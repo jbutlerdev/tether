@@ -446,6 +446,47 @@ void test_serial_link_set_config_rejects_invalid_cr() {
   TEST_ASSERT_FALSE(saw_configure);
 }
 
+// Test 12: kSetChannel switches the LoRa channel on the bridge. The
+// payload is a single US915 channel index; the radio re-configures to
+// that channel's frequency (Go's Transport.SetChannel must not be a
+// silent no-op anymore).
+void test_serial_link_set_channel_applies_frequency() {
+  auto serial = std::make_shared<MockSerialPort>();
+  auto radio_backend = std::make_shared<MockRadioBackend>();
+  auto radio = std::make_shared<LoRaRadio>(radio_backend);
+  SerialLink link(serial, radio);
+
+  // Channel 7 = 902.3 MHz + 7 × 125 kHz = 903.175 MHz.
+  Frame cfg{};
+  cfg.type = FrameType::kSetChannel;
+  cfg.payload = std::vector<uint8_t>{7};
+  std::vector<uint8_t> cfg_bytes = EncodeFrame(cfg);
+  serial->Feed(std::span<const uint8_t>(cfg_bytes.data(), cfg_bytes.size()));
+
+  link.Step();
+
+  TEST_ASSERT_EQUAL_UINT64(903'175'000ULL, radio_backend->last_frequency_hz);
+}
+
+// Test 13: kSetChannel with an out-of-range index is rejected
+// (returns false from HandleSerialFrame — no frequency change).
+void test_serial_link_set_channel_rejects_out_of_range() {
+  auto serial = std::make_shared<MockSerialPort>();
+  auto radio_backend = std::make_shared<MockRadioBackend>();
+  auto radio = std::make_shared<LoRaRadio>(radio_backend);
+  SerialLink link(serial, radio);
+
+  Frame cfg{};
+  cfg.type = FrameType::kSetChannel;
+  cfg.payload = std::vector<uint8_t>{64}; // out of range (0..63)
+  std::vector<uint8_t> cfg_bytes = EncodeFrame(cfg);
+  serial->Feed(std::span<const uint8_t>(cfg_bytes.data(), cfg_bytes.size()));
+
+  link.Step();
+
+  TEST_ASSERT_EQUAL_UINT64(0, radio_backend->last_frequency_hz);
+}
+
 // Unity entry point.
 int main(int /*argc*/, char ** /*argv*/) {
   UNITY_BEGIN();
@@ -465,5 +506,7 @@ int main(int /*argc*/, char ** /*argv*/) {
   RUN_TEST(test_serial_link_drains_cad_then_txdone_in_order);
   RUN_TEST(test_serial_link_set_config_various_sf_bw);
   RUN_TEST(test_serial_link_set_config_rejects_invalid_cr);
+  RUN_TEST(test_serial_link_set_channel_applies_frequency);
+  RUN_TEST(test_serial_link_set_channel_rejects_out_of_range);
   return UNITY_END();
 }

@@ -46,6 +46,16 @@ void SerialLink::Step() {
 
 bool SerialLink::HandleSerialFrame(const Frame &f) {
   switch (f.type) {
+  case FrameType::kSetChannel: {
+    // Switch the LoRa channel. Payload = 1 byte: the US915 channel
+    // index (0..63). The Go side used to silently no-op SetChannel;
+    // now the frequency actually changes on the bridge.
+    if (f.payload.size() < 1) {
+      return false;
+    }
+    return radio_->SetChannel(f.payload[0]);
+  }
+
   case FrameType::kSetConfig: {
     // Payload: [sf:1][bw:1][cr:1][power:int8][sync:1]
     //   sf: 7..12, bw: 0=125, 1=250, 2=500 kHz,

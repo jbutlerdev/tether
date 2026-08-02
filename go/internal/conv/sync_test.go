@@ -4,6 +4,8 @@ package conv_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/jbutlerdev/tether/go/internal/conv"
+	"github.com/jbutlerdev/tether/go/internal/radio"
+	"github.com/jbutlerdev/tether/go/pkg/protocol"
 	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 )
 
@@ -37,6 +41,70 @@ func (f *fakeRadio) Send(ctx context.Context, env *protocolpb.Envelope) error {
 		fmt.Printf("DEBUG fakeRadio.Send: env %d msg_type=%v\n", f.sendN, env.MsgType)
 	}
 	return nil
+}
+
+// The rest of radio.Radio needed for the oversized-UI_UPDATE
+// FragmentAndSend path. The FragmentAndSend Sender only needs
+// Receive to poll for ACKs; this fake has nothing to say.
+func (f *fakeRadio) Init(ctx context.Context, _ radio.Preset) error  { return nil }
+func (f *fakeRadio) SetChannel(context.Context, radio.Channel) error { return nil }
+func (f *fakeRadio) Close() error                                    { return nil }
+func (f *fakeRadio) Receive(ctx context.Context) (*protocolpb.Envelope, error) {
+	<-ctx.Done()
+	return nil, io.EOF
+}
+
+// ackRadio is a fakeRadio that acknowledges every envelope it sends,
+// behaving like the M5's radio task: each received fragment is
+// immediately acknowledged with the correct (conv_id, msg_id, seq)
+// cumulative window. This lets the FragmentAndSend Sender make
+// progress in the oversized-UI_UPDATE test.
+type ackRadio struct {
+	fakeRadio
+	ackMu   sync.Mutex
+	pending *protocolpb.Envelope
+}
+
+func (f *ackRadio) Send(ctx context.Context, env *protocolpb.Envelope) error {
+	if err := f.fakeRadio.Send(ctx, env); err != nil {
+		return err
+	}
+	f.ackMu.Lock()
+	f.pending = env
+	f.ackMu.Unlock()
+	return nil
+}
+
+func (f *ackRadio) Receive(ctx context.Context) (*protocolpb.Envelope, error) {
+	var env *protocolpb.Envelope
+	for {
+		f.ackMu.Lock()
+		env = f.pending
+		f.ackMu.Unlock()
+		if env != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, io.EOF
+		case <-time.After(time.Millisecond):
+		}
+	}
+	bmp := protocol.AckBitmap{}
+	bmp.Set(env.SeqNum)
+	next, lo, hi := bmp.Encode()
+	ackEnv := &protocolpb.Envelope{
+		ProtocolVersion: 1,
+		MsgType:         protocolpb.MsgType_MSG_TYPE_ACK,
+		ConversationId:  append([]byte(nil), env.ConversationId...),
+		MessageId:       env.MessageId,
+		Payload: protocol.EncodeAckPayload(
+			env.ConversationId, env.MessageId, next, lo, hi),
+	}
+	f.ackMu.Lock()
+	f.pending = nil
+	f.ackMu.Unlock()
+	return ackEnv, nil
 }
 
 func (f *fakeRadio) Envelopes() []*protocolpb.Envelope {
@@ -398,4 +466,77 @@ func TestSync_DefaultsApplied(t *testing.T) {
 	}
 	// Behavioural check: a 0 SendTimeout and 0 MinInterval do
 	// not panic or block. The smoke is: construct + close.
+}
+
+// TestSync_OversizedUIUpdate_Fragmented verifies that a conversation
+// whose serialized ConvInfo exceeds the 221-byte wire chunk limit is
+// sent as multiple UI_UPDATE fragments (each ≤ MaxPayloadSize, same
+// msg_id) with per-chunk ACK — not silently dropped by the wire
+// encoder, which used to return ErrPayloadTooLarge and log a warning.
+func TestSync_OversizedUIUpdate_Fragmented(t *testing.T) {
+	t.Parallel()
+	store := conv.NewMemStore()
+	radio := &ackRadio{}
+	sync_ := conv.NewSync(conv.SyncConfig{
+		Store:       store,
+		Radio:       radio,
+		SenderID:    0x0001,
+		TargetID:    0xFFFF,
+		SendTimeout: 2 * time.Second,
+	})
+	runSync(t, sync_)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id := [16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+		0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10}
+	// A 400-char target pushes the serialized ConvInfo well past
+	// protocol.MaxPayloadSize (221).
+	if _, _, err := store.Upsert(ctx, id, conv.ConvInfo{
+		Name:   "forge-room",
+		Kind:   conv.KindForge,
+		Target: strings.Repeat("a", 400),
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// The fragment Sender ACKs each chunk against ackRadio, so all
+	// fragments land. Wait for at least two (fragmentation is the
+	// point) with slack for the run to complete.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		if radio.Count() >= 2 {
+			// Give the final fragment's ACK a moment to land so no
+			// retransmit-in-flight is double counted.
+			time.Sleep(150 * time.Millisecond)
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	envs := radio.Envelopes()
+	if len(envs) < 2 {
+		t.Fatalf("UI_UPDATE was not fragmented: got %d envelope(s)", len(envs))
+	}
+	msgID := envs[0].MessageId
+	total := 0
+	for _, e := range envs {
+		if e.MsgType != protocolpb.MsgType_MSG_TYPE_UI_UPDATE {
+			t.Errorf("fragment MsgType: want UI_UPDATE, got %v", e.MsgType)
+		}
+		if len(e.Payload) > protocol.MaxPayloadSize {
+			t.Errorf("fragment payload %d > MaxPayloadSize %d",
+				len(e.Payload), protocol.MaxPayloadSize)
+		}
+		if e.MessageId != msgID {
+			t.Errorf("fragment MessageId %d != first %d", e.MessageId, msgID)
+		}
+		total += len(e.Payload)
+	}
+	if total <= protocol.MaxPayloadSize {
+		t.Errorf("fragments total %d not bigger than one chunk", total)
+	}
 }

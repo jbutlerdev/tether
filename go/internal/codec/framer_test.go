@@ -126,3 +126,17 @@ func TestFramer_TruncatedFrame(t *testing.T) {
 		t.Fatal("DecodeBlob with truncated frame should error")
 	}
 }
+
+// TestFramer_ZeroLengthFrameAborts verifies the agreed-on semantics
+// for a 0-length frame prefix: it is corruption, NOT a skip. The M5
+// firmware's decode loop breaks on [0x00,0x00]; the Go side returns
+// an error so a truncated/garbled blob is never partially decoded.
+func TestFramer_ZeroLengthFrameAborts(t *testing.T) {
+	framer := NewFramer(NewMock())
+	// A valid frame FOLLOWED by garbage: len=0 then len=0...
+	blob := []byte{0x00, 0x00, 0x00, 0x00}
+	_, err := framer.DecodeBlob(blob)
+	if err == nil {
+		t.Fatal("DecodeBlob with a zero-length frame prefix should error")
+	}
+}

@@ -19,7 +19,7 @@ elseif(COMMAND idf_component_register)
   idf_component_register(
     SRCS "src/spi_bus.cpp"
     INCLUDE_DIRS "include"
-    REQUIRES driver esp_littlefs RadioLib board
+    REQUIRES driver board
   )
 else()
   # We are being included by something other than ESP-IDF or the host

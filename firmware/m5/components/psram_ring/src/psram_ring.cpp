@@ -112,6 +112,19 @@ size_t PsramRing::Read(uint8_t *out, size_t len) {
   return to_read;
 }
 
+size_t PsramRing::Discard(size_t len) {
+  if (!buf_ || len == 0)
+    return 0;
+  size_t tail = tail_.load(std::memory_order_relaxed);
+  size_t head = head_.load(std::memory_order_acquire);
+  size_t available = head - tail;
+  size_t to_drop = (len < available) ? len : available;
+  if (to_drop > 0) {
+    tail_.store(tail + to_drop, std::memory_order_release);
+  }
+  return to_drop;
+}
+
 size_t PsramRing::Available() const {
   size_t head = head_.load(std::memory_order_acquire);
   size_t tail = tail_.load(std::memory_order_acquire);

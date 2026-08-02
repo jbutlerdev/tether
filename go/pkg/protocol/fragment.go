@@ -1,9 +1,10 @@
 // Fragmentation and reassembly for the Tether wire format.
 //
 // Wire format: see proto/tether.proto. A payload that does not fit in a
-// single Envelope (max 227 bytes per chunk) is split into multiple
-// Envelopes with the same (message_id, conversation_id) and seq_num
-// 0..total_seqs-1. The Sender appends START/END control messages
+// single Envelope (max 221 bytes per chunk — 255-byte SX1262 FIFO minus
+// the 34-byte fixed header) is split into multiple Envelopes with the
+// same (message_id, conversation_id) and seq_num 0..total_seqs-1. The
+// Sender appends START/END control messages
 // around the data sequence; this file is concerned only with the
 // splitting and joining, not with the control messages. See plan §2.2.
 package protocol

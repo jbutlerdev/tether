@@ -301,3 +301,79 @@ func TestEncodeSetConfigPayload(t *testing.T) {
 		}
 	}
 }
+
+// TestTransport_SetChannelSendsFrame verifies SetChannel is no longer
+// a documented no-op: it emits a kSetChannel frame carrying the
+// channel index, which the bridge resolves to a US915 frequency.
+func TestTransport_SetChannelSendsFrame(t *testing.T) {
+	goPort, bridgePort := newPipePair()
+	defer goPort.Close()
+	defer bridgePort.Close()
+
+	bridgeDec := NewFrameDecoder()
+	var bridgeMu sync.Mutex
+	var bridgeFrames []Frame
+	bridgeDone := make(chan struct{})
+	go func() {
+		defer close(bridgeDone)
+		buf := make([]byte, 64)
+		for {
+			n, err := bridgePort.Read(buf)
+			if n > 0 {
+				bridgeMu.Lock()
+				bridgeDec.Feed(buf[:n])
+				for {
+					f, ok := bridgeDec.Next()
+					if !ok {
+						break
+					}
+					bridgeFrames = append(bridgeFrames, f)
+				}
+				bridgeMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	tr := NewTransport(TransportConfig{Port: goPort})
+	if err := tr.SetChannel(context.Background(), radio.Channel{Index: 7}); err != nil {
+		t.Fatalf("SetChannel: %v", err)
+	}
+	// The write is synchronous through net.Pipe; wait for the reader.
+	waitBridgeFrames(t, &bridgeMu, &bridgeFrames, 1, time.Second)
+	bridgeMu.Lock()
+	defer bridgeMu.Unlock()
+	if len(bridgeFrames) == 0 {
+		t.Fatal("no frame received at bridge")
+	}
+	f := bridgeFrames[0]
+	if f.Type != FrameSetChannel {
+		t.Errorf("frame type: got %v, want FrameSetChannel", f.Type)
+	}
+	if len(f.Payload) != 1 || f.Payload[0] != 7 {
+		t.Errorf("payload: got %v, want [7]", f.Payload)
+	}
+	// Out-of-range index is rejected before any frame is written.
+	if err := tr.SetChannel(context.Background(), radio.Channel{Index: 64}); err == nil {
+		t.Error("SetChannel(64): want error, got nil")
+	}
+}
+
+func waitBridgeFrames(t *testing.T, mu *sync.Mutex, frames *[]Frame, n int, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := len(*frames)
+		mu.Unlock()
+		if got >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("waited %v for %d frame(s), have %d", d, n, len(*frames))
+}

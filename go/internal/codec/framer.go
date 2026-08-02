@@ -74,6 +74,12 @@ func (f *Framer) EncodeBlob(pcm []int16) ([]byte, error) {
 // DecodeBlob decodes a length-delimited blob back into PCM samples.
 // Each 2-byte little-endian length prefix indicates the size of the
 // next Opus frame. An empty blob returns nil.
+//
+// A zero-length frame prefix is treated as CORRUPTION and aborts the
+// decode (returns an error), matching the M5 firmware's decode loop
+// (main.cpp: `frameLen == 0 → break`). No encoder produces len=0
+// frames, so the two sides agree: a [0x00,0x00] prefix means the
+// blob is damaged and the rest is not decoded.
 func (f *Framer) DecodeBlob(blob []byte) ([]int16, error) {
 	if len(blob) == 0 {
 		return nil, nil
@@ -86,7 +92,7 @@ func (f *Framer) DecodeBlob(blob []byte) ([]int16, error) {
 		frameLen := int(binary.LittleEndian.Uint16(blob[:2]))
 		blob = blob[2:]
 		if frameLen == 0 {
-			continue
+			return nil, errors.New("codec: zero-length frame prefix (corrupt blob)")
 		}
 		if len(blob) < frameLen {
 			return nil, fmt.Errorf("codec: truncated frame: need %d, have %d", frameLen, len(blob))

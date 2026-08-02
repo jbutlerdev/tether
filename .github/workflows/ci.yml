@@ -67,10 +67,13 @@ jobs:
       - name: Check formatting
         run: |
           clang-format --version
-          # Exclude PlatformIO dependency cache (.pio/) and local build
-          # artefacts (build/) which hold third-party headers and
-          # generated code that are not under our formatting control.
-          find firmware/ -type d \( -name '.pio' -o -name 'build' -o -name '.git' \) -prune \
+          # Exclude PlatformIO dependency cache (.pio/), local build
+          # artefacts (build/), and the vendored third-party library
+          # trees (RadioLib, micro_opus, esp_littlefs) which are not
+          # under our formatting control.
+          find firmware/ -type d \( -name '.pio' -o -name 'build' -o -name '.git' \
+              -o -path '*/components/RadioLib' -o -path '*/components/micro_opus' \
+              -o -path '*/components/esp_littlefs' \) -prune \
               -o \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) -print \
               | xargs clang-format --dry-run --Werror
 

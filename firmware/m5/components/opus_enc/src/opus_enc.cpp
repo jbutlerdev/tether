@@ -18,6 +18,8 @@
 
 #ifdef TETHER_M5_HOST_TEST
 #include <opus/opus.h>
+#else
+#include "opus.h"
 #endif
 
 namespace tether::m5 {

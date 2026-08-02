@@ -119,6 +119,11 @@ func (p *Pipeline) bufferAndFlush(ctx context.Context, convID [16]byte, delta st
 	// still buffered, so a long agent reply without a
 	// sentence boundary is still spoken within the SLA.
 	if buf.text.Len() > 0 && buf.flushTimer == nil && p.flushTO > 0 {
+		// The force-flush timer must outlive the event whose append
+		// armed it: speakAndSend below drives the radio burst, which
+		// can legitimately take longer than a per-event deadline.
+		// Use the pipeline-lifetime baseCtx, not the event ctx.
+		baseCtx := p.baseCtx
 		buf.flushTimer = time.AfterFunc(p.flushTO, func() {
 			p.bufMu.Lock()
 			if buf.text.Len() > 0 {
@@ -127,7 +132,7 @@ func (p *Pipeline) bufferAndFlush(ctx context.Context, convID [16]byte, delta st
 				buf.lastFlush = time.Now()
 				buf.flushTimer = nil
 				p.bufMu.Unlock()
-				_ = p.speakAndSend(ctx, convID, out)
+				_ = p.speakAndSend(baseCtx, convID, out)
 				return
 			}
 			buf.flushTimer = nil
@@ -152,8 +157,16 @@ func (p *Pipeline) bufferAndFlush(ctx context.Context, convID [16]byte, delta st
 // speakAndSend is the workhorse: text → TTS → Opus → fragment
 // → radio. It is used by every per-event handler that needs
 // to emit spoken audio.
+//
+// The 30 s budget applies to the TTS REQUEST only. The radio
+// burst that follows must not be bounded by a per-event deadline:
+// FragmentAndSend holds ctx across a long/lossy downlink where the
+// 2 s ACK timeout × 5 retries × N chunks can easily exceed 30 s, so
+// a deadline here would drop the tail of every long utterance.
 func (p *Pipeline) speakAndSend(ctx context.Context, convID [16]byte, text string) error {
-	pcm, sr, err := p.cfg.TTS.Synthesize(ctx, text)
+	ttsCtx, cancel := context.WithTimeout(ctx, p.ttsTO)
+	defer cancel()
+	pcm, sr, err := p.cfg.TTS.Synthesize(ttsCtx, text)
 	if err != nil {
 		return fmt.Errorf("forge: tts: %w", err)
 	}
@@ -184,8 +197,11 @@ func (p *Pipeline) speakAndSend(ctx context.Context, convID [16]byte, text strin
 		return fmt.Errorf("forge: encode: %w", err)
 	}
 	// Send as a TTS_DATA envelope. The radio layer is
-	// responsible for fragmentation, ACK, and retry.
-	return p.sendTTS(ctx, convID, opus)
+	// responsible for fragmentation, ACK, and retry. Use a
+	// context with the deadline stripped (values preserved) so
+	// the Sender can retransmit across the whole burst.
+	sendCtx := context.WithoutCancel(ctx)
+	return p.sendTTS(sendCtx, convID, opus)
 }
 
 // sendTTS hands one TTS_DATA envelope to the radio. The

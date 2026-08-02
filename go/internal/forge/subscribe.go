@@ -71,6 +71,11 @@ func (p *Pipeline) subscribe(ctx context.Context, convID [16]byte, sessionID str
 		return fmt.Errorf("forge: subscribe: %w", err)
 	}
 
+	// The consumer's dispatch context is a cancelable child of the
+	// pipeline-lifetime baseCtx. It is canceled when the consumer
+	// stops (stop-and-replace, stream end) but carries no deadline,
+	// so dispatch cannot kill a radio burst mid-sentence.
+	dctx, dcancel := context.WithCancel(p.baseCtx)
 	sc := &sseConsumer{
 		pipeline:  p,
 		sessionID: sessionID,
@@ -79,6 +84,8 @@ func (p *Pipeline) subscribe(ctx context.Context, convID [16]byte, sessionID str
 		done:      done,
 		closer:    closer,
 		finished:  make(chan struct{}),
+		ctx:       dctx,
+		cancel:    dcancel,
 	}
 	p.consMu.Lock()
 	p.consumers[convID] = sc

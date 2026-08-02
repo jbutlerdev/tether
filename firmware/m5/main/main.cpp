@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
@@ -89,8 +90,15 @@ tether::m5::StorageFlush *g_flush = nullptr;
 // PSRAM ring; the AudioCaptureEntry task drains the ring into this
 // buffer. On PTT release, this buffer is enqueued to the radio task
 // as the message payload.
+//
+// The buffer and the recording flag are shared between the
+// button-debounce task (OnPttStateChange: clear on press, move+clear
+// on release) and the audio-capture task (drain loop). Concurrent
+// std::vector mutation is UB, so every access takes g_recording_mutex
+// (created in app_main). g_is_recording is read under the same lock.
 std::vector<uint8_t> g_recording_buffer;
 bool g_is_recording = false;
+SemaphoreHandle_t g_recording_mutex = nullptr;
 
 // TTS playback buffer: accumulates incoming TTS_DATA payloads until
 // TTS_END arrives, then decodes and plays via I2S.
@@ -100,9 +108,12 @@ std::vector<uint8_t> g_tts_buffer;
 void OnPttStateChange(tether::m5::PttState old_s, tether::m5::PttState new_s) {
   if (old_s != tether::m5::PttState::kRecording &&
       new_s == tether::m5::PttState::kRecording) {
-    // PTT pressed - start recording.
+    // PTT pressed - start recording. Take the mutex so a concurrent
+    // drain in AudioCaptureEntry cannot interleave with the clear.
+    xSemaphoreTake(g_recording_mutex, portMAX_DELAY);
     g_recording_buffer.clear();
     g_is_recording = true;
+    xSemaphoreGive(g_recording_mutex);
     if (g_display) {
       g_display->Clear();
       g_display->DrawText(0, 0, "REC");
@@ -110,11 +121,16 @@ void OnPttStateChange(tether::m5::PttState old_s, tether::m5::PttState new_s) {
     }
   } else if (old_s == tether::m5::PttState::kRecording &&
              new_s == tether::m5::PttState::kQueued) {
-    // PTT released - enqueue the recording to the radio task.
+    // PTT released - swap the recording out under the lock, then
+    // enqueue it (no lock while the vector is moved).
+    std::vector<uint8_t> payload;
+    xSemaphoreTake(g_recording_mutex, portMAX_DELAY);
     g_is_recording = false;
-    if (g_radio_task && !g_recording_buffer.empty()) {
-      g_radio_task->Enqueue(kDefaultConvID, std::move(g_recording_buffer));
-      g_recording_buffer.clear();
+    payload.swap(g_recording_buffer);
+    g_recording_buffer.clear();
+    xSemaphoreGive(g_recording_mutex);
+    if (g_radio_task && !payload.empty()) {
+      g_radio_task->Enqueue(kDefaultConvID, std::move(payload));
     }
     if (g_display) {
       g_display->Clear();
@@ -137,21 +153,50 @@ void OnPttStateChange(tether::m5::PttState old_s, tether::m5::PttState new_s) {
 }
 
 // Incoming packet handler (TTS / UI_UPDATE).
+//
+// The radio task reassembles + dedups inbound fragments, so this
+// handler sees COMPLETE messages: a TTS audio message is one kData
+// envelope (audio_kind=TTS) whose payload is a whole length-delimited
+// blob of Opus frames; TTS_END is a single envelope; UI_UPDATE is a
+// complete ConvInfo protobuf. It also ACKs every inbound envelope, so
+// lost markers are retransmitted by the base station instead of
+// corrupting the TTS playback buffer.
 void OnIncomingPacket(const tether::m5::IncomingPacket &pkt) {
-  if (pkt.header.msg_type == tether::m5::MsgType::kTtsData) {
-    // TTS audio chunk - append to the TTS playback buffer. The
-    // payload is a length-delimited blob of Opus frames (same
-    // format as the recording buffer). We decode + play on TTS_END.
+  switch (pkt.header.msg_type) {
+  case tether::m5::MsgType::kUnspecified:
+  case tether::m5::MsgType::kStart:
+  case tether::m5::MsgType::kEnd:
+  case tether::m5::MsgType::kAck:
+  case tether::m5::MsgType::kTtsData:
+    // Reserved for uplink sync / logging; the radio task ACKs every
+    // received envelope internally and TTS audio arrives as a single
+    // kData envelope (audio_kind=TTS), so there is nothing to do.
+    // (Listed before the kTtsEnd case so no case label jumps over
+    // its initialized locals.)
+    break;
+  case tether::m5::MsgType::kData:
+    if (pkt.header.audio_kind != tether::m5::AudioKind::kTts) {
+      // DATA with AudioKind::mic is an uplink echo of our own PTT;
+      // ignore.
+      break;
+    }
+    // TTS audio message - append the reassembled Opus blob to the
+    // TTS playback buffer. Dedup happened in the radio task, so each
+    // blob is appended exactly once. We decode + play on TTS_END.
     g_tts_buffer.insert(g_tts_buffer.end(), pkt.payload.begin(),
                         pkt.payload.end());
-  } else if (pkt.header.msg_type == tether::m5::MsgType::kTtsEnd) {
+    break;
+  case tether::m5::MsgType::kTtsEnd: {
     // TTS_END - decode the buffered Opus frames and play via I2S.
     if (g_display) {
       g_display->Clear();
       g_display->DrawText(0, 0, "Playing TTS");
       g_display->Flush();
     }
-    // Decode the length-delimited blob frame by frame.
+    // Decode the length-delimited blob frame by frame. A zero-length
+    // prefix aborts the remaining blob (agreed with the Go codec:
+    // Framer.DecodeBlob returns an error on a 0-length frame — it is
+    // treated as corruption, not skipped).
     size_t off = 0;
     while (off + 2 <= g_tts_buffer.size()) {
       uint16_t frameLen = g_tts_buffer[off] | (g_tts_buffer[off + 1] << 8);
@@ -170,10 +215,16 @@ void OnIncomingPacket(const tether::m5::IncomingPacket &pkt) {
       g_display->DrawText(0, 0, "TTS done");
       g_display->Flush();
     }
-  } else if (pkt.header.msg_type == tether::m5::MsgType::kUiUpdate) {
+    break;
+  }
+  case tether::m5::MsgType::kUiUpdate:
     // UI_UPDATE - the conv_manager would handle this. For v1 we
     // just log it; full conv DB wiring is below.
-    ESP_LOGI(kTag, "UI_UPDATE received");
+    ESP_LOGI(kTag, "UI_UPDATE received (conv %02x%02x)",
+             pkt.header.conversation_id[0], pkt.header.conversation_id[1]);
+    break;
+  default:
+    break;
   }
 }
 
@@ -190,6 +241,11 @@ void RadioTaskEntry(void * /*arg*/) {
 
 void AudioCaptureEntry(void * /*arg*/) {
   for (;;) {
+    // Check + drain under the mutex: OnPttStateChange may clear or
+    // move the buffer (and toggle g_is_recording) at any moment from
+    // the button task, so a mutex-free push_back would be a torn
+    // vector write (UB).
+    xSemaphoreTake(g_recording_mutex, portMAX_DELAY);
     if (g_capture && g_is_recording) {
       // Encode one frame into the PSRAM ring.
       g_capture->RunOnce();
@@ -204,10 +260,13 @@ void AudioCaptureEntry(void * /*arg*/) {
           continue;
         // Ensure we have enough data in the ring for the full frame.
         if (g_ring->Available() < frameLen) {
-          // Partial frame - can't unread, so reset and wait.
-          // (In practice this shouldn't happen because RunOnce writes
-          // the length + frame atomically, but guard against it.)
-          g_ring->ResetForTest();
+          // Partial frame - can't unread; drop it (advance the read
+          // cursor past it) instead of wiping the whole recording,
+          // and let the next iteration pick up the next length
+          // prefix. The old ResetForTest() erased EVERYTHING on a
+          // single partial frame — silent loss of the whole take.
+          ESP_LOGW(kTag, "dropping partial opus frame (%u bytes)", frameLen);
+          g_ring->Discard(frameLen);
           break;
         }
         std::vector<uint8_t> frame(frameLen);
@@ -220,6 +279,7 @@ void AudioCaptureEntry(void * /*arg*/) {
                                   frame.end());
       }
     }
+    xSemaphoreGive(g_recording_mutex);
     vTaskDelay(pdMS_TO_TICKS(20)); // 20 ms = 1 Opus frame
   }
 }
@@ -238,6 +298,11 @@ void WatchdogEntry(void * /*arg*/) {
 
 extern "C" void app_main(void) {
   ESP_LOGI(kTag, "tether boot (%s)", tether::m5::board::kBoardName);
+
+  // 0. Recording-state mutex (guards g_recording_buffer + the
+  //    g_is_recording flag shared by the button and audio tasks).
+  g_recording_mutex = xSemaphoreCreateMutex();
+  assert(g_recording_mutex != nullptr);
 
   // 1. NVS.
   esp_err_t err = nvs_flash_init();

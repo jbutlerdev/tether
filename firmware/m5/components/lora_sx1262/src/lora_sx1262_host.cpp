@@ -48,7 +48,11 @@ MockRadioBackend::Receive(uint32_t /*timeout_ms*/) {
   if (receive_returns_empty || next_received.empty()) {
     return std::nullopt;
   }
-  return next_received;
+  // Single-read semantics: the radio task's RX pump polls every Step,
+  // so a sticky packet would be re-processed (and re-ACKed) forever.
+  auto out = std::move(next_received);
+  next_received.clear();
+  return out;
 }
 
 bool MockRadioBackend::StartCAD() {

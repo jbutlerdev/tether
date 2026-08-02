@@ -198,9 +198,24 @@ func NewSimulator(opts ...Option) (*Simulator, error) {
 	go func() { _ = pcUpRecv.Run(s.ctx) }()
 
 	// M5 downlink receiver: reassembles TTS fragments → speaker.
+	// The virtual M5 behaves like the real firmware's radio task: on a
+	// TTS_END marker it (a) records that the burst is done and (b)
+	// acknowledges the marker so the base's Sender can retry a lost
+	// one (the real firmware does this via its ACK-emission path).
 	m5DownRecv := radio.NewReceiver(s.m5Down,
 		radio.ReceiverOptionOnMessage(s.handleDownlinkMessage),
 		radio.ReceiverOptionOnAck(s.handleDownlinkAck),
+		radio.ReceiverOptionOnMarker(func(convID []byte, msgID uint32) {
+			s.markTTSEnd()
+			ack := &radio.OutgoingAck{
+				ConversationID: append([]byte(nil), convID...),
+				MessageID:      msgID,
+				NextExpected:   1, // seq 0 acked ⇒ all marker chunks acked
+			}
+			if err := s.sendAck(s.m5Down, ack); err != nil {
+				_ = err
+			}
+		}),
 		radio.ReceiverOptionMessageTimeout(60*time.Second),
 		radio.ReceiverOptionLogger(cfg.logger),
 	)
@@ -458,7 +473,30 @@ type ttsAdapter struct {
 
 func (a *ttsAdapter) Send(ctx context.Context, env *protocolpb.Envelope) error {
 	if env.MsgType == protocolpb.MsgType_MSG_TYPE_TTS_END || len(env.Payload) == 0 {
-		a.sim.markTTSEnd()
+		// Transmit the marker over the downlink as a real single-
+		// envelope message (matching the daemon's downlinkAdapter): the
+		// virtual M5's receiver surfaces it via OnMarker and ACKs it,
+		// so a marker lost under injected loss is retransmitted by the
+		// Sender below — the same reliability the real firmware gets
+		// from its ACK-emission path.
+		marker := &protocolpb.Envelope{
+			ProtocolVersion: 1,
+			MsgType:         protocolpb.MsgType_MSG_TYPE_TTS_END,
+			ConversationId:  append([]byte(nil), env.ConversationId...),
+			MessageId:       a.sim.msgID.Add(1),
+			SeqNum:          0,
+			TotalSeqs:       1,
+		}
+		sender := radio.NewSender(a.sim.pcDown, []*protocolpb.Envelope{marker},
+			radio.SenderOptionTimeout(a.sim.ackTimeout),
+			radio.SenderOptionMaxRetry(a.sim.maxRetry))
+		_, failed, _, err := sender.Run(ctx)
+		if err != nil {
+			return err
+		}
+		if failed != nil {
+			return radio.ErrMaxRetries
+		}
 		return nil
 	}
 	convID := make([]byte, len(env.ConversationId))

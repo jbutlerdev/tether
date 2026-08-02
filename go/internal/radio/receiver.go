@@ -58,6 +58,7 @@ type Receiver struct {
 	radio          Radio
 	onMessage      func(*IncomingMessage)
 	onAck          func(*OutgoingAck)
+	onMarker       func(convID []byte, msgID uint32)
 	logger         *slog.Logger
 	messageTimeout time.Duration
 	convIDLen      int // expected conv_id length
@@ -74,6 +75,16 @@ func ReceiverOptionOnMessage(fn func(*IncomingMessage)) ReceiverOption {
 // ReceiverOptionOnAck sets the per-chunk-ack callback.
 func ReceiverOptionOnAck(fn func(*OutgoingAck)) ReceiverOption {
 	return func(r *Receiver) { r.onAck = fn }
+}
+
+// ReceiverOptionOnMarker sets a callback for single-envelope marker
+// messages (MsgType TTS_END). Markers carry no fragmented payload, so
+// they are dispatched as they arrive rather than waiting for
+// reassembly. This is how a virtual M5 (e2e simulator) observes a
+// TTS_END marker the base station sent, with the same semantics as the
+// real firmware's incoming-handler path.
+func ReceiverOptionOnMarker(fn func(convID []byte, msgID uint32)) ReceiverOption {
+	return func(r *Receiver) { r.onMarker = fn }
 }
 
 // ReceiverOptionLogger sets the structured logger.
@@ -156,6 +167,15 @@ func (r *Receiver) Run(ctx context.Context) error {
 				protocolpb.MsgType_MSG_TYPE_START,
 				protocolpb.MsgType_MSG_TYPE_END:
 				r.handleDataEnvelope(ctx, states, env)
+			case protocolpb.MsgType_MSG_TYPE_TTS_END:
+				// Single-envelope downlink marker: surface it to
+				// onMarker if installed (e.g. the e2e simulator's
+				// virtual M5, which must behave like the real
+				// firmware's radio task and acknowledge the marker
+				// so a lost one is retransmitted).
+				if r.onMarker != nil {
+					r.onMarker(env.ConversationId, env.MessageId)
+				}
 			default:
 				// Ignore other msg types (ACK, TTS_DATA, etc).
 			}

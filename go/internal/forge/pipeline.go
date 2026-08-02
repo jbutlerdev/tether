@@ -112,6 +112,17 @@ type PipelineConfig struct {
 	// sentence waits before being force-flushed. Defaults
 	// to 3 seconds.
 	BufferFlushTimeout time.Duration
+	// BaseCtx is the pipeline-lifetime context used for radio
+	// sends and the force-flush timer. It MUST outlive individual
+	// events: a per-event deadline must not kill a long/lossy
+	// downlink burst or silently drop a force-flushed sentence
+	// (the 2 s ACK timeout × 5 retries × N chunks can exceed any
+	// reasonable per-event budget). Defaults to context.Background().
+	BaseCtx context.Context
+	// TTSRequestTimeout is the budget applied to a single TTS
+	// synthesis request only — NOT to the radio burst that follows
+	// it. Defaults to 30 seconds.
+	TTSRequestTimeout time.Duration
 }
 
 // Pipeline is the voice ↔ forge glue. Construct with
@@ -123,6 +134,8 @@ type Pipeline struct {
 	boundChrs string
 	flushEnd  bool
 	flushTO   time.Duration
+	baseCtx   context.Context
+	ttsTO     time.Duration
 	framer    *codec.Framer
 
 	// per-session text buffers (keyed by 16-byte convID).
@@ -158,6 +171,14 @@ func NewPipeline(cfg PipelineConfig) *Pipeline {
 	if flushTO == 0 {
 		flushTO = 3 * time.Second
 	}
+	baseCtx := cfg.BaseCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ttsTO := cfg.TTSRequestTimeout
+	if ttsTO == 0 {
+		ttsTO = 30 * time.Second
+	}
 	framer := cfg.Framer
 	if framer == nil {
 		framer = codec.NewFramer(cfg.Codec)
@@ -169,6 +190,8 @@ func NewPipeline(cfg PipelineConfig) *Pipeline {
 		boundChrs: boundChrs,
 		flushEnd:  flushEnd,
 		flushTO:   flushTO,
+		baseCtx:   baseCtx,
+		ttsTO:     ttsTO,
 		framer:    framer,
 		buffers:   make(map[[16]byte]*sentenceBuffer),
 		consumers: make(map[[16]byte]*sseConsumer),

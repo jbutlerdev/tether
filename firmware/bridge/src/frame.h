@@ -30,6 +30,10 @@ enum class FrameType : uint8_t {
   kAck = 0x03,
   kCadResult = 0x04,
   kSetConfig = 0x10,
+  // kSetChannel: Go→bridge, switch the LoRa channel. Payload = 1 byte
+  // (US915 channel index 0..63). The bridge resolves index → frequency
+  // via LoRaRadio::SetChannel.
+  kSetChannel = 0x11,
   kLog = 0x80,
   kError = 0xFF,
 };

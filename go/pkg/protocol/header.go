@@ -18,7 +18,7 @@
 //	26      2     total_seqs       // LE uint16; total chunks
 //	28      1     msg_type         // START/DATA/END/ACK/TTS_DATA/...
 //	29      1     flags            // bit0=RETRANSMIT, bit1=LAST_TTS
-//	30      1     audio_kind       // 0=mic, 1=tts, 2=beep
+//	30      1     audio_kind       // UNSPECIFIED=0, MIC=1, TTS=2, BEEP=3
 //	31      1     reserved         // 0
 //	32      2     header_crc       // CRC-16/CCITT-FALSE over bytes 0..31
 //	34      …     payload          // ≤ MaxPayloadSize bytes

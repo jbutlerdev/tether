@@ -6,6 +6,24 @@
 // handles ACKs with the self-describing 28-byte ACK format (§8.6).
 // On real hardware it runs at priority 23 on core 1; on host tests
 // we expose the state machine directly.
+//
+// ACK semantics (research.md §8.5/§8.6, mirrored from Go's
+// protocol.AckBitmap): the base station's ACKs are CUMULATIVE. An
+// ACK carries a 32-bit window relative to next_expected_seq — every
+// seq < next_expected_seq is acked by implication, and bitmap bit i
+// (LSB = i=0) covers seq (next_expected_seq + i). This task keeps the
+// same sliding window on the TX side (next_expected_ + acked_bitmap_)
+// so messages longer than 32 chunks work and absolute-vs-cumulative
+// ACK confusion is impossible.
+//
+// The task also performs inbound reassembly (mirroring Go's
+// radio.Receiver): START/DATA/END fragments keyed by
+// (conversation_id, message_id) are buffered, deduplicated per seq,
+// and ACKed cumulatively on every DATA/END arrival. When a message
+// is complete it is handed to the incoming handler with the
+// reassembled payload. Single-envelope messages (TTS_END, UI_UPDATE,
+// TTS_DATA without fragmentation) are delivered immediately and
+// ACKed so the base station's Sender can treat them as reliable.
 
 #pragma once
 
@@ -50,12 +68,31 @@ enum class RadioState : uint8_t {
   kRxListening = 4,
 };
 
+// kDefaultAckTimeoutMs is how long the task waits for a per-chunk ACK
+// before retransmitting (research.md §8.5: 2 s). On host tests the
+// wait must be a few milliseconds so a tight Step() loop makes
+// progress in wall-clock time.
+inline constexpr uint32_t kDefaultAckTimeoutMs =
+#ifdef TETHER_M5_HOST_TEST
+    4;
+#else
+    2000;
+#endif
+
+// kMaxRxMessages bounds the inbound reassembly table. A downlink
+// burst is a handful of in-flight messages (TTS_DATA + TTS_END per
+// sentence); 4 is ample and keeps the table tiny.
+inline constexpr size_t kMaxRxMessages = 4;
+
 class RadioTask {
 public:
   // sender_id is this node's address (M5 = 0x0001);
   // target_id is the base station's address (0x0002).
+  // ack_timeout_ms is the per-chunk ACK wait before a retransmit
+  // (defaults to kDefaultAckTimeoutMs).
   RadioTask(LoraRadio &radio, uint16_t sender_id = 0x0001,
-            uint16_t target_id = 0x0002);
+            uint16_t target_id = 0x0002,
+            uint32_t ack_timeout_ms = kDefaultAckTimeoutMs);
 
   // Queue a new outbound message. Returns the assigned msg_id.
   uint32_t Enqueue(const uint8_t conversation_id[kConvIDSize],
@@ -74,7 +111,10 @@ public:
 
   // Inject an ACK bitmap (used by tests to simulate the bridge
   // acknowledging chunks). The bitmap covers the current message.
-  void InjectAckForTest(uint32_t msg_id, uint32_t bitmap);
+  // next_expected_seq defaults to 0 (absolute bitmap); pass a
+  // cumulative base to exercise the §8.6 sliding window.
+  void InjectAckForTest(uint32_t msg_id, uint32_t bitmap,
+                        uint16_t next_expected_seq = 0);
 
   // Pump the state machine one step. Returns true if the task is
   // still busy (caller should call again).
@@ -101,10 +141,44 @@ private:
   // its index, or -1 if every chunk is acked.
   int SendOneDataChunk();
   void SendEndPacket();
+  // SendChunk transmits chunk `idx` (bounds-checked). Used by both
+  // SendOneDataChunk (first send) and the kWaitingAck retransmit.
+  void SendChunk(uint32_t idx);
   void HandleRxPacket(std::span<const uint8_t> raw);
   void HandleAck(const Ack &ack);
+  void HandleInboundEnvelope(const Header &hdr,
+                             std::span<const uint8_t> payload);
+  void HandleInboundData(const Header &hdr, std::span<const uint8_t> payload);
+  // Deliver a single-envelope message (TTS_END / UI_UPDATE / big
+  // unfragmented bodies) to the incoming handler and ACK it.
+  void DeliverEnvelope(const Header &hdr, std::span<const uint8_t> payload,
+                       bool ack);
+  // AckWindow is the per-message inbound cumulative-ACK window.
+  struct RxMessage {
+    uint8_t conversation_id[kConvIDSize] = {};
+    uint32_t message_id = 0;
+    uint16_t total_seqs = 0;
+    MsgType msg_type = MsgType::kUnspecified;
+    AudioKind audio_kind = AudioKind::kUnspecified;
+    uint32_t next_expected = 0; // All seqs < next_expected are acked.
+    uint32_t bitmap = 0;        // Window bits relative to next_expected.
+    std::vector<std::vector<uint8_t>> chunks; // payloads by seq_num
+  };
+  RxMessage *FindOrCreateRx(const Header &hdr);
+  void RemoveRx(RxMessage *rx);
+  // SetAckSeq mirrors protocol.AckBitmap.Set (cumulative window).
+  void SetAckSeq(RxMessage *rx, uint32_t seq);
+  // EmitAck builds and transmits a self-describing 28-byte ACK for hdr
+  // reflecting the given cumulative window.
+  void EmitAck(const Header &hdr, uint32_t next, uint32_t bitmap);
+  void TryCompleteRx(RxMessage &rx, const Header &hdr);
   // Transmit a protocol-encoded packet on the radio.
   void TransmitPacket(const Header &hdr, std::span<const uint8_t> payload);
+  // IsAcked returns true if seq is acked per the cumulative window.
+  bool IsAcked(uint32_t seq) const;
+  // PumpRx pulls one pending inbound packet off the radio into
+  // rx_queue_ (non-blocking).
+  void PumpRx();
 
   LoraRadio &radio_;
   uint16_t sender_id_;
@@ -115,11 +189,25 @@ private:
   RadioMessage current_msg_;
   uint32_t current_chunks_total_ = 0;
   uint32_t current_chunks_acked_ = 0;
+  // TX-side cumulative ACK window (research.md §8.6): every seq <
+  // next_expected_ is acked by implication; acked_bitmap_ bit i covers
+  // seq (next_expected_ + i).
+  uint32_t next_expected_ = 0;
   uint32_t acked_bitmap_ = 0;
   int retransmits_left_ = 0;
   int start_repeats_remaining_ = 0;
-  int last_sent_chunk_ = -1; // index of the last DATA chunk sent
+  // pending_chunk_ is the chunk currently on air awaiting its ACK.
+  // The ACK deadline is measured in Step() ticks (wait_ticks_left_),
+  // because the task loop runs at a fixed period (10 ms on target) and
+  // a tick-counted deadline keeps host tests deterministic.
+  int pending_chunk_ = -1;
+  uint32_t wait_ticks_left_ = 0;
+  uint32_t ack_wait_ticks_ = 0; // ticks per ACK wait (computed in ctor)
   RadioState state_ = RadioState::kIdle;
+
+  // Inbound reassembly table (bounded by kMaxRxMessages).
+  std::vector<RxMessage> rx_messages_; // Ordered by arrival; front is
+                                       // the oldest (eviction target).
 
   // Inbound queue (test-injected or radio-received).
   std::queue<std::vector<uint8_t>> rx_queue_;

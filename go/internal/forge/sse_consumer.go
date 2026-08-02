@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"io"
 	"sync"
-	"time"
 )
 
 // sseConsumer is the per-session event pump. It owns the
@@ -35,7 +34,13 @@ type sseConsumer struct {
 	closer    io.Closer
 	finished  chan struct{}
 	stopOnce  sync.Once
-	cancel    context.CancelFunc
+	// ctx is the consumer's dispatch context: derived from the
+	// pipeline-lifetime baseCtx and canceled when the consumer
+	// stops. Dispatch uses it WITHOUT a per-event deadline so a
+	// long/lossy radio burst is never killed mid-sentence (the TTS
+	// request keeps its own 30 s budget in speakAndSend).
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // run pumps events until the subscription ends. The
@@ -46,6 +51,7 @@ type sseConsumer struct {
 func (c *sseConsumer) run() {
 	defer close(c.finished)
 	defer func() { _ = c.closer.Close() }()
+	defer c.cancel() // release the dispatch context on any exit path
 	for ev := range c.events {
 		c.dispatch(ev)
 	}
@@ -65,12 +71,14 @@ func (c *sseConsumer) stop() {
 // select on either.
 func (c *sseConsumer) done_() <-chan struct{} { return c.finished }
 
-// dispatch routes one event to the right handler. The
-// session-scoped context is recreated per call so a single
-// bad event cannot poison the pump.
+// dispatch routes one event to the right handler. The dispatch
+// context is the consumer's cancelable child of the pipeline's
+// baseCtx — it carries NO per-event deadline. The 30 s budget
+// applies to the TTS synthesis request (see speakAndSend); the
+// radio burst that follows must not be bounded by it, or a
+// lossy downlink would drop the tail of every long utterance.
 func (c *sseConsumer) dispatch(ev Event) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	ctx := c.ctx
 	switch ev.Type {
 	case EventTextDelta:
 		var d struct {

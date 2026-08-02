@@ -35,10 +35,12 @@ import (
 type SyncConfig struct {
 	// Store is the conversation store to watch. Required.
 	Store Store
-	// Radio is the LoRa radio the M5 listens on. Required. This is
-	// the send-only radio.PacketSender subset; Sync never needs to receive
-	// or reconfigure the radio.
-	Radio radio.PacketSender
+	// Radio is the LoRa radio the M5 listens on. Required. Because a
+	// UI_UPDATE payload can exceed the 221-byte wire chunk size, Sync
+	// fragments oversized envelopes and runs a Sender over the radio
+	// (which needs Receive for the per-chunk ACKs). Hand the daemon's
+	// mux AckRadio so the sync Sender shares the muxed ack channel.
+	Radio radio.Radio
 	// SenderID is the Tether node id that owns the radio
 	// (typically the base station's node id, e.g. 0x0001).
 	SenderID uint32
@@ -61,7 +63,7 @@ type SyncConfig struct {
 // exits when ctx is canceled.
 type Sync struct {
 	store  Store
-	radio  radio.PacketSender
+	radio  radio.Radio
 	logger *slog.Logger
 	cfg    SyncConfig
 
@@ -166,7 +168,28 @@ func (s *Sync) handle(ctx context.Context, ev Change) error {
 
 	sCtx, cancel := context.WithTimeout(ctx, s.sendTimeout)
 	defer cancel()
+	// The radio layer does not fragment on its own. Payloads that fit
+	// in one chunk take the fast single-envelope path (no ACK
+	// round-trip, matching the tests); a payload larger than
+	// MaxPayloadSize (long Matrix room ids + forge session UUID +
+	// encryption key can exceed 221 bytes) used to fail silently in
+	// the wire encoder.
+	if len(env.Payload) > protocol.MaxPayloadSize {
+		return s.fragSend(sCtx, env)
+	}
 	return s.radio.Send(sCtx, env)
+}
+
+// fragSend transmits an oversized UI_UPDATE through the fragment →
+// Sender path (per-chunk ACK + retry) so the M5's reassembler can
+// rebuild it. The message id is the envelope's own, and every
+// fragment keeps MsgType=UI_UPDATE so the M5 knows the flow kind.
+func (s *Sync) fragSend(ctx context.Context, env *protocolpb.Envelope) error {
+	convID := append([]byte(nil), env.ConversationId...)
+	return radio.FragmentAndSend(ctx, s.radio, env.Payload, env.MessageId,
+		convID, protocolpb.MsgType_MSG_TYPE_UI_UPDATE,
+		protocolpb.AudioKind_AUDIO_KIND_UNSPECIFIED,
+		s.sendTimeout, 5)
 }
 
 // shouldSend returns true if no UI_UPDATE for the given conv id

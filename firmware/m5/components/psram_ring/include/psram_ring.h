@@ -40,6 +40,11 @@ public:
   // actually read (0 if the ring is empty).
   size_t Read(uint8_t *out, size_t len);
 
+  // Advance the read cursor past up to `len` bytes without copying
+  // (used to drop a corrupt/partial frame while keeping the rest of
+  // the ring intact). Returns the number of bytes discarded.
+  size_t Discard(size_t len);
+
   // Number of bytes available to read.
   size_t Available() const;
 

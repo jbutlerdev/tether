@@ -64,6 +64,10 @@ const (
 	FrameCadResult FrameType = 0x04
 	// FrameSetConfig is sent by the Go side to configure the LoRa radio.
 	FrameSetConfig FrameType = 0x10
+	// FrameSetChannel is sent by the Go side to switch the LoRa
+	// channel. Payload = 1 byte (US915 channel index 0..63); the
+	// bridge resolves index → frequency.
+	FrameSetChannel FrameType = 0x11
 	// FrameLog is a log line from the bridge.
 	FrameLog FrameType = 0x80
 	// FrameError is an error message from the bridge.

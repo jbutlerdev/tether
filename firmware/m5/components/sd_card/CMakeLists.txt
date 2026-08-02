@@ -14,6 +14,7 @@ elseif(COMMAND idf_component_register)
     SRCS "src/sd_card.cpp"
     INCLUDE_DIRS "include"
     REQUIRES driver esp_littlefs spi_bus
+    PRIV_REQUIRES vfs
   )
 else()
   message(STATUS

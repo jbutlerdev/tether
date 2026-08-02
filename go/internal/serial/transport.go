@@ -176,18 +176,22 @@ func (t *Transport) Receive(ctx context.Context) (*protocolpb.Envelope, error) {
 	}
 }
 
-// SetChannel switches the bridge's LoRa frequency. For v1 we stay on
-// channel 0 (902.3 MHz); this sends a kSetConfig with the same preset
-// but a new frequency. The bridge's SerialLink handles kSetConfig by
-// re-configuring the radio.
+// SetChannel switches the bridge's LoRa channel. The channel index is
+// sent to the bridge as a kSetChannel frame (payload = 1 byte); the
+// bridge's SerialLink resolves the index to a US915 frequency and
+// re-configures the radio. This used to be a documented no-op with a
+// comment claiming a kSetConfig frame carried the frequency — it did
+// not, so every caller silently stayed on channel 0.
 func (t *Transport) SetChannel(_ context.Context, ch radio.Channel) error {
+	if ch.Index >= 64 {
+		return fmt.Errorf("serial: channel index %d out of range 0..63", ch.Index)
+	}
 	t.mu.Lock()
 	t.curCh = ch.Index
 	t.mu.Unlock()
-	// The bridge's kSetConfig only sets the preset, not the frequency.
-	// Frequency is set via a separate mechanism — for v1 (single
-	// channel) this is a no-op; the bridge defaults to ch 0.
-	// TODO(v2): add a kSetChannel frame type for frequency hopping.
+	if err := t.writeFrame(Frame{Type: FrameSetChannel, Payload: []byte{ch.Index}}); err != nil {
+		return fmt.Errorf("serial: set-channel frame: %w", err)
+	}
 	return nil
 }
 

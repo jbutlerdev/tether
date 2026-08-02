@@ -21,7 +21,6 @@
 #include "esp_littlefs.h"
 #include "esp_log.h"
 #include "esp_vfs.h"
-#include "esp_vfs_littlefs.h"
 
 #include "spi_bus.h"
 

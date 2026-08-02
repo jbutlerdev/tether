@@ -12,9 +12,9 @@ message Envelope {
   fixed32 seq_num = 6;               // chunk index, 0-based
   fixed32 total_seqs = 7;            // total chunks in this message
   MsgType msg_type = 8;              // START / DATA / END / ACK / TTS_DATA / TTS_END / UI_UPDATE
-  AudioKind audio_kind = 9;          // 0=mic, 1=tts, 2=beep
+  AudioKind audio_kind = 9;          // UNSPECIFIED=0, MIC=1, TTS=2, BEEP=3
   fixed32 flags = 10;                // bit0=RETRANSMIT, bit1=LAST_TTS_CHUNK
-  bytes payload = 11;                // ≤ 227 bytes
+  bytes payload = 11;                // ≤ 221 bytes (255 FIFO − 34 header)
   fixed32 header_crc = 12;           // CRC-16/CCITT, but stored as uint32
 }
 

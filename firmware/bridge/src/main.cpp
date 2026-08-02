@@ -4,9 +4,10 @@
 // Serial, 921 600 baud, frame protocol from frame.h) and the LoRa
 // radio (SX1262 via RadioLib). setup() brings up the serial port,
 // initializes the SX1262 with the default preset (SF11/BW125/CR4/8,
-// 20 dBm, sync 0xF3 — research.md §6.1), and constructs the
-// SerialLink. loop() drives SerialLink::Step() in a tight loop and
-// feeds the nRF52840 hardware watchdog every second.
+// 20 dBm, sync 0xF3 — research.md §6.1), configures + starts the
+// nRF52840 hardware watchdog, and constructs the SerialLink. loop()
+// drives SerialLink::Step() in a tight loop and feeds the watchdog
+// every second.
 //
 // This file is compiled only in the [env:rak4631] environment; the
 // [env:native] host test build excludes it via build_src_filter so the
@@ -78,6 +79,18 @@ void setup() {
   delay(100);
   Serial.println("tether: bridge boot");
 
+  // Configure and START the nRF52840 hardware watchdog. Previously
+  // loop() wrote the reload magic to NRF_WDT->RR[0] every second, but
+  // the WDT was never configured or started — a hung loop() reset
+  // nothing. With the counter configured here (4 s at 32.768 kHz
+  // LFCLK, RR[0] enabled, run-in-sleep + run-in-halt), the reload
+  // writes in loop() actually feed it.
+  NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) |
+                    (WDT_CONFIG_HALT_Run << WDT_CONFIG_HALT_Pos);
+  NRF_WDT->CRV = 4 * 32768;         // 4 s timeout
+  NRF_WDT->RREN = WDT_RREN_RR0_Msk; // reload register 0 enabled
+  NRF_WDT->TASKS_START = 1;
+
   // Construct the LoRa radio: RadioLib backend on the RAK4631's
   // hardware SPI bus, wrapped in LoRaRadio.
   auto backend = tether::bridge::MakeRadioLibBackend(
@@ -105,7 +118,8 @@ void loop() {
     g_link->Step();
   }
 
-  // Feed the nRF52840 hardware watchdog. Writing 0x6E524635 to
+  // Feed the nRF52840 hardware watchdog (configured + started in
+  // setup(): 4 s timeout, RR[0] enabled). Writing 0x6E524635 to
   // NRF_WDT->RR[0] reloads the counter.
   const uint32_t now = millis();
   if (now - last_feed_ms >= kWatchdogFeedPeriodMs) {

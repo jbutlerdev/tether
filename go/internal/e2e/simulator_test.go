@@ -7,6 +7,7 @@ package e2e_test
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/jbutlerdev/tether/go/internal/conv"
 	"github.com/jbutlerdev/tether/go/internal/e2e"
+	"github.com/jbutlerdev/tether/go/internal/radio"
 	"github.com/jbutlerdev/tether/go/pkg/protocol"
 	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 )
@@ -225,6 +227,18 @@ func (c *captureSender) Send(_ context.Context, env *protocolpb.Envelope) error 
 	c.envs = append(c.envs, env)
 	c.mu.Unlock()
 	return nil
+}
+
+// The rest of radio.Radio, so captureSender can satisfy conv.Sync's
+// Radio (the sync only ever calls Send for small UI_UPDATE payloads).
+func (c *captureSender) Init(context.Context, radio.Preset) error { return nil }
+func (c *captureSender) SetChannel(context.Context, radio.Channel) error {
+	return nil
+}
+func (c *captureSender) Close() error { return nil }
+func (c *captureSender) Receive(ctx context.Context) (*protocolpb.Envelope, error) {
+	<-ctx.Done()
+	return nil, io.EOF
 }
 func (c *captureSender) waitFor(n int, d time.Duration) error {
 	deadline := time.Now().Add(d)

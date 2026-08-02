@@ -72,24 +72,41 @@ size_t AudioCapture::RunOnce() {
     frames_dropped_++;
     return 0;
   }
-  // Write a 2-byte little-endian length prefix + frame data so the
-  // drain task can split the ring back into individual Opus frames.
-  // If the ring can't fit both, drop the frame.
+  // Write the 2-byte little-endian length prefix + frame as ONE
+  // contiguous chunk so a concurrent reader (storage_flush, or the
+  // drain loop) can never observe a length prefix without its frame
+  // bytes. The ring publishes a write with a single atomic head store,
+  // so the whole (len, frame) pair becomes visible atomically. The
+  // old two-Write sequence let a reader see the len before the frame
+  // and treat it as corruption.
+  //
+  // Opus frames at 8 kHz / 16 kbps / 20 ms are ~40 bytes; the 512-byte
+  // stack chunk covers any legal encoder output for this config.
+  constexpr size_t kMaxChunk = 512; // 2 + max frame
+  if (bytes.size() > kMaxChunk - 2) {
+    frames_dropped_++;
+    return 0;
+  }
   size_t needed = 2 + bytes.size();
   if (ring_.FreeSpace() < needed) {
     frames_dropped_++;
     return 0;
   }
-  uint8_t lenBuf[2] = {static_cast<uint8_t>(bytes.size() & 0xFF),
-                       static_cast<uint8_t>((bytes.size() >> 8) & 0xFF)};
-  ring_.Write(lenBuf, 2);
-  size_t written = ring_.Write(bytes.data(), bytes.size());
-  if (written == 0) {
+  uint8_t chunk[kMaxChunk];
+  chunk[0] = static_cast<uint8_t>(bytes.size() & 0xFF);
+  chunk[1] = static_cast<uint8_t>((bytes.size() >> 8) & 0xFF);
+  std::memcpy(chunk + 2, bytes.data(), bytes.size());
+  size_t written = ring_.Write(chunk, needed);
+  if (written < needed) {
+    // Ring filled mid-write — the published head is atomic, so the
+    // reader either sees the whole (len, frame) or a short frame that
+    // it drops gracefully on the next drain. Count the frame as
+    // dropped either way.
     frames_dropped_++;
     return 0;
   }
   frames_encoded_++;
-  return written + 2;
+  return written;
 }
 
 void AudioCapture::SetInputPcmForTest(const int16_t *pcm, size_t n) {

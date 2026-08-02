@@ -83,6 +83,24 @@ void test_ring_partial_reads() {
   TEST_ASSERT_EQUAL_MEMORY(in.data(), out.data(), 32);
 }
 
+// Test: Discard advances the read cursor without destroying the rest
+// of the ring (used to drop a single partial/corrupt frame instead of
+// wiping the whole recording — bug fix).
+void test_ring_discard_keeps_rest() {
+  PsramRing ring(64);
+  std::vector<uint8_t> in(32);
+  for (size_t i = 0; i < in.size(); ++i)
+    in[i] = static_cast<uint8_t>(i);
+  TEST_ASSERT_EQUAL_size_t(32, ring.Write(in.data(), 32));
+  // Drop 12 bytes, then read the remaining 20.
+  TEST_ASSERT_EQUAL_size_t(12, ring.Discard(12));
+  std::vector<uint8_t> out(20);
+  TEST_ASSERT_EQUAL_size_t(20, ring.Read(out.data(), 20));
+  TEST_ASSERT_EQUAL_MEMORY(in.data() + 12, out.data(), 20);
+  // Discarding beyond the available bytes clamps.
+  TEST_ASSERT_EQUAL_size_t(0, ring.Discard(100));
+}
+
 // Test 6: non-power-of-two capacity rejected.
 void test_ring_is_power_of_2() {
   TEST_ASSERT_THROW(PsramRing(63), std::invalid_argument);
@@ -150,6 +168,7 @@ int main(int argc, const char **argv) {
   RUN_TEST(test_ring_read_empty);
   RUN_TEST(test_ring_wraparound);
   RUN_TEST(test_ring_partial_reads);
+  RUN_TEST(test_ring_discard_keeps_rest);
   RUN_TEST(test_ring_is_power_of_2);
   RUN_TEST(test_ring_concurrent_spsc);
   RUN_TEST(test_ring_capacity);

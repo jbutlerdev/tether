@@ -246,9 +246,9 @@ type Envelope struct {
 	SeqNum          uint32                 `protobuf:"fixed32,6,opt,name=seq_num,json=seqNum,proto3" json:"seq_num,omitempty"`                                  // chunk index, 0-based
 	TotalSeqs       uint32                 `protobuf:"fixed32,7,opt,name=total_seqs,json=totalSeqs,proto3" json:"total_seqs,omitempty"`                         // total chunks in this message
 	MsgType         MsgType                `protobuf:"varint,8,opt,name=msg_type,json=msgType,proto3,enum=tether.v1.MsgType" json:"msg_type,omitempty"`         // START / DATA / END / ACK / TTS_DATA / TTS_END / UI_UPDATE
-	AudioKind       AudioKind              `protobuf:"varint,9,opt,name=audio_kind,json=audioKind,proto3,enum=tether.v1.AudioKind" json:"audio_kind,omitempty"` // 0=mic, 1=tts, 2=beep
+	AudioKind       AudioKind              `protobuf:"varint,9,opt,name=audio_kind,json=audioKind,proto3,enum=tether.v1.AudioKind" json:"audio_kind,omitempty"` // UNSPECIFIED=0, MIC=1, TTS=2, BEEP=3
 	Flags           uint32                 `protobuf:"fixed32,10,opt,name=flags,proto3" json:"flags,omitempty"`                                                 // bit0=RETRANSMIT, bit1=LAST_TTS_CHUNK
-	Payload         []byte                 `protobuf:"bytes,11,opt,name=payload,proto3" json:"payload,omitempty"`                                               // ≤ 227 bytes
+	Payload         []byte                 `protobuf:"bytes,11,opt,name=payload,proto3" json:"payload,omitempty"`                                               // ≤ 221 bytes (255 FIFO − 34 header)
 	HeaderCrc       uint32                 `protobuf:"fixed32,12,opt,name=header_crc,json=headerCrc,proto3" json:"header_crc,omitempty"`                        // CRC-16/CCITT, but stored as uint32
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache

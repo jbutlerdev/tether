@@ -54,6 +54,7 @@ void test_encode_decode_round_trip() {
       {FrameType::kRxPacket, {0xAA, 0xBB, 0xCC}},
       {FrameType::kCadResult, {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}},
       {FrameType::kSetConfig, std::vector<uint8_t>(16, 0xAB)},
+      {FrameType::kSetChannel, {0x07}},
       {FrameType::kLog, std::vector<uint8_t>(32, 0xCD)},
       {FrameType::kError, {0xFF}},
       {FrameType::kRxPacket,

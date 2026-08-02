@@ -167,10 +167,13 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		radio.ReceiverOptionLogger(logger),
 	)
 
-	// conv.Sync: watch the store and push UI_UPDATEs to the M5.
+	// conv.Sync: watch the store and push UI_UPDATEs to the M5. It
+	// sends over the Mux's AckRadio so oversized UI_UPDATEs can be
+	// fragmented with per-chunk ACKs (the M5's radio task reassembles
+	// and ACKs them; the Sender reads those ACKs from the ack channel).
 	d.sync = conv.NewSync(conv.SyncConfig{
 		Store:    cfg.Store,
-		Radio:    cfg.Bridge, // PacketSender subset
+		Radio:    d.mux.AckRadio(),
 		SenderID: cfg.SenderID,
 		TargetID: cfg.TargetID,
 		Logger:   logger,
@@ -244,17 +247,40 @@ type downlinkAdapter struct {
 
 func (a *downlinkAdapter) Send(ctx context.Context, env *protocolpb.Envelope) error {
 	if env.MsgType == protocolpb.MsgType_MSG_TYPE_TTS_END || len(env.Payload) == 0 {
-		// TTS_END is a stream marker; it carries no audio. Emit it as
-		// a single envelope so the M5 can clear its "playing"
-		// indicator. (The current Receiver ignores non-DATA types, so
-		// this is a forward-compat seam; the M5 firmware's radio_task
-		// handles TTS_END directly.)
+		// TTS_END is a stream marker; it carries no audio. It MUST be
+		// reliable: if it is lost on the air, the M5 never flushes its
+		// TTS buffer and stale audio is prepended to the next
+		// utterance. Send it through the fragment/ACK path as a
+		// single-envelope message — the M5's radio task ACKs
+		// single-envelope TTS_END messages, so a lost marker is
+		// retransmitted by the Sender here.
 		marker := &protocolpb.Envelope{
 			ProtocolVersion: 1,
 			MsgType:         protocolpb.MsgType_MSG_TYPE_TTS_END,
 			ConversationId:  append([]byte(nil), env.ConversationId...),
+			MessageId:       a.d.msgID.Add(1),
+			SeqNum:          0,
+			TotalSeqs:       1,
 		}
-		return a.d.bridge.Send(ctx, marker)
+		timeout := a.d.cfg.AckTimeout
+		maxRetry := a.d.cfg.MaxRetry
+		var opts []radio.SenderOption
+		if timeout > 0 {
+			opts = append(opts, radio.SenderOptionTimeout(timeout))
+		}
+		if maxRetry > 0 {
+			opts = append(opts, radio.SenderOptionMaxRetry(maxRetry))
+		}
+		sender := radio.NewSender(a.d.mux.AckRadio(), []*protocolpb.Envelope{marker},
+			opts...)
+		_, failed, _, err := sender.Run(ctx)
+		if err != nil {
+			return err
+		}
+		if failed != nil {
+			return radio.ErrMaxRetries
+		}
+		return nil
 	}
 	convID := make([]byte, len(env.ConversationId))
 	copy(convID, env.ConversationId)

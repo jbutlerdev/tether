@@ -654,3 +654,53 @@ func waitForRadioCount(t *testing.T, r *captureRadio, n int, d time.Duration) {
 	r.mu.Unlock()
 	t.Fatalf("radios: only %d envs after %v (want %d)", got, d, n)
 }
+
+// ctxProbeRadio records whether the context handed to Send carries a
+// deadline. Used to assert the radio burst is not bounded by the
+// per-event ctx (bug fix: the 30 s budget applies to TTS only).
+type ctxProbeRadio struct {
+	sendCtxDeadlineSet bool
+	mu                 sync.Mutex
+}
+
+func (c *ctxProbeRadio) Send(ctx context.Context, _ *protocolpb.Envelope) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, c.sendCtxDeadlineSet = ctx.Deadline()
+	return nil
+}
+
+// TestPipeline_RadioSendNotBoundedByEventDeadline verifies that the
+// TTS radio burst is NOT bounded by the per-event context deadline.
+// A long/lossy downlink (2 s ACK timeout × 5 retries × N chunks)
+// exceeds any per-event budget; a deadline here would drop the tail
+// of the utterance. The TTS request keeps its own TTSRequestTimeout.
+func TestPipeline_RadioSendNotBoundedByEventDeadline(t *testing.T) {
+	t.Parallel()
+	h := newPipelineHarness(t, "ignored")
+	defer h.forge.Close()
+
+	cr := &ctxProbeRadio{}
+	store := h.store
+	p := forge.NewPipeline(forge.PipelineConfig{
+		Forge:   h.forge,
+		STT:     h.stt,
+		TTS:     h.tts,
+		Codec:   h.cd,
+		Store:   store,
+		Radio:   cr,
+		Profile: "coder",
+	})
+	// A 20 ms event budget that the TTS+radio path crosses by far.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	if err := p.HandleSSETextDelta(shortCtx, h.sessionID, "Hello there, tether."); err != nil {
+		t.Logf("HandleSSETextDelta returned (may be ctx-canceled TTS): %v", err)
+	}
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.sendCtxDeadlineSet {
+		t.Error("radio Send received a context WITH a deadline; the burst must not be bounded by the per-event ctx")
+	}
+}
