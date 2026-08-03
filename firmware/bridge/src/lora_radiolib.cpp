@@ -68,6 +68,11 @@ public:
     preset_ = preset;
     const ConfigLoRa_t cfg = MakeConfig(preset_, freq_mhz_);
     radio_.begin(cfg);
+    // RAK4631: the SX1262 TCXO is powered through DIO3 at 1.8 V
+    // (meshtastic's RAK4631 variant.h: SX126X_DIO3_TCXO_VOLTAGE 1.8).
+    // begin(ConfigLoRa_t) leaves tcxoVoltage at the class default
+    // (1.6 V), so pin it explicitly after every (re)configuration.
+    radio_.setTCXO(1.8f);
   }
 
   void SetFrequency(uint64_t frequency_hz) override {
@@ -76,6 +81,7 @@ public:
     freq_mhz_ = static_cast<float>(frequency_hz) / 1000000.0f;
     const ConfigLoRa_t cfg = MakeConfig(preset_, freq_mhz_);
     radio_.begin(cfg);
+    radio_.setTCXO(1.8f);
   }
 
   void WaitWhileBusy() override {
@@ -130,8 +136,6 @@ private:
   Preset preset_{};
   float freq_mhz_ = 902.3f; // US915 ch 0; matches Channel::FromIndex(0)
 };
-
-} // namespace
 
 std::shared_ptr<RadioBackend>
 MakeRadioLibBackend(uint32_t pin_nss, uint32_t pin_reset, uint32_t pin_dio1,

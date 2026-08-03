@@ -13,9 +13,9 @@
 // [env:native] host test build excludes it via build_src_filter so the
 // host harness can compile without <Arduino.h>.
 //
-// The RAK4631 wiring (SX1262 on the WisBlock): NSS=SS, DIO1=DIO1,
-// RESET=NRST, BUSY=BUSY. These are the default RadioLib pins for the
-// RAK4631; see RadioLib's src/modules/SX126x for the pin map.
+// The RAK4631 wiring (SX1262 on the WisBlock): NSS=P0.42, DIO1=P0.47,
+// RESET=P0.38, BUSY=P0.46 — see the pin block below (cross-checked
+// against Meshtastic's RAK4631 variant.h).
 
 #include <Arduino.h>
 #include <RadioLib.h>
@@ -37,12 +37,18 @@ namespace {
 // slack before the reset fires.
 constexpr uint32_t kWatchdogFeedPeriodMs = 1000;
 
-// RAK4631 SX1262 pin map (WisBlock standard). These match the
-// RadioLib default for the RAK4631 module.
-constexpr uint32_t kPinSx1262Nss = SS;
-constexpr uint32_t kPinSx1262Reset = RADIOLIB_NRST;
-constexpr uint32_t kPinSx1262Dio1 = RADIOLIB_DIO1;
-constexpr uint32_t kPinSx1262Busy = RADIOLIB_BUSY;
+// RAK4631 SX1262 pin map. Cross-checked against Meshtastic's RAK4631
+// variant.h (variants/nrf52840/rak4631/variant.h), which ships these
+// exact values in production: the SX1262 lives on the high-numbered
+// nRF52840 pins P0.38/P0.42/P0.46/P0.47 (not exposed on the WisBlock
+// connector - the radio is on-module). Note: the RADIOLIB_NRST /
+// RADIOLIB_DIO1 / RADIOLIB_BUSY "constants" this file previously
+// referenced never existed in any RadioLib release, so the rak4631
+// env never compiled.
+constexpr uint32_t kPinSx1262Nss = 42;   // P0.42, SX1262 NSS
+constexpr uint32_t kPinSx1262Dio1 = 47;  // P0.47, SX1262 DIO1
+constexpr uint32_t kPinSx1262Reset = 38; // P0.38, SX1262 RESET
+constexpr uint32_t kPinSx1262Busy = 46;  // P0.46, SX1262 BUSY
 
 // File-scope pointer to the SerialLink, set in setup() and read in
 // loop(). This avoids a global constructor-order problem (the link
@@ -53,9 +59,14 @@ std::shared_ptr<tether::bridge::SerialLink> g_link;
 // ArduinoHardwareSerial wraps Arduino's Serial (the USB CDC port)
 // as a SerialPort for the SerialLink. The RAK4631's native USB port
 // appears as /dev/ttyACM0 on the host.
+//
+// The parameter is Stream&, not HardwareSerial&: on the Adafruit
+// nRF52 core, `Serial` is a `Adafruit_USBD_CDC`, which derives from
+// Stream (not from HardwareSerial), so a HardwareSerial& reference
+// does not bind. available/readBytes/write are all Stream/Print.
 class ArduinoHardwareSerial : public tether::bridge::SerialPort {
 public:
-  explicit ArduinoHardwareSerial(HardwareSerial &serial) : serial_(serial) {}
+  explicit ArduinoHardwareSerial(Stream &serial) : serial_(serial) {}
 
   size_t Available() const override { return serial_.available(); }
 
@@ -68,7 +79,7 @@ public:
   }
 
 private:
-  HardwareSerial &serial_;
+  Stream &serial_;
 };
 
 } // namespace

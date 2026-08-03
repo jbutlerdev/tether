@@ -18,8 +18,9 @@
 namespace tether::bridge {
 
 // MakeRadioLibBackend creates a RadioLib-backed RadioBackend for the
-// RAK4631 (SX1262 on hardware SPI). The pins are the WisBlock
-// standard: NSS=SS, DIO1=DIO1, RESET=NRST, BUSY=BUSY.
+// RAK4631 (SX1262 on hardware SPI). Pin values are the Meshtastic
+// RAK4631 map: NSS=42 (P0.42), DIO1=47 (P0.47), RESET=38 (P0.38),
+// BUSY=46 (P0.46).
 std::shared_ptr<RadioBackend>
 MakeRadioLibBackend(uint32_t pin_nss, uint32_t pin_reset, uint32_t pin_dio1,
                     uint32_t pin_busy, SPIClass &spi);
