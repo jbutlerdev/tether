@@ -21,6 +21,7 @@
 #ifdef TETHER_M5_HOST_TEST
 #include "freertos_shim.h"
 #else
+#include "board.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #endif
@@ -35,6 +36,9 @@ void DebounceTaskEntry(void *arg) {
   auto *self = static_cast<Buttons *>(arg);
   constexpr uint32_t kPeriod = 10;
   while (self->IsDebounceTaskRunningForTask()) {
+#ifndef TETHER_M5_HOST_TEST
+    self->PollHardwareGpios();
+#endif
     self->Tick(kPeriod);
     vTaskDelay(pdMS_TO_TICKS(kPeriod));
   }
@@ -52,8 +56,62 @@ bool Buttons::Init(EventHandler handler) {
     p = PinState{};
   }
   now_ms_ = 0;
+#ifndef TETHER_M5_HOST_TEST
+  // Hardware build: configure the two button GPIOs (from board.h) as
+  // inputs with internal pull-ups and start the polling/debounce
+  // task. On the T3-S3 MVSR, kPinButtonPtt is the BOOT button
+  // (GPIO 0) repurposed as PTT; kPinButtonMenu is the optional
+  // external menu button (GPIO 4). Host tests drive Tick() directly
+  // and use SimulatePress/ReleaseForTest, so neither runs there.
+  const gpio_num_t pins[kButtonCount] = {tether::m5::board::kPinButtonPtt,
+                                         tether::m5::board::kPinButtonMenu};
+  for (size_t i = 0; i < kButtonCount; ++i) {
+    if (pins[i] == GPIO_NUM_NC)
+      continue;
+    gpio_reset_pin(pins[i]);
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << static_cast<int>(pins[i]);
+    cfg.mode = GPIO_MODE_INPUT;
+    cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE; // polled at 10 ms by the debounce task
+    if (gpio_config(&cfg) != ESP_OK) {
+      ESP_LOGE(kTag, "gpio_config failed for button %d (GPIO %d)",
+               static_cast<int>(i), static_cast<int>(pins[i]));
+      return false;
+    }
+  }
+  if (!StartDebounceTask(10)) {
+    ESP_LOGE(kTag, "debounce task start failed");
+    return false;
+  }
+  ESP_LOGI(kTag, "buttons: PTT=GPIO%d menu=GPIO%d (active-low, polled 10 ms)",
+           static_cast<int>(tether::m5::board::kPinButtonPtt),
+           static_cast<int>(tether::m5::board::kPinButtonMenu));
+#endif
   return true;
 }
+
+#ifndef TETHER_M5_HOST_TEST
+// Poll the button GPIOs into the raw state. Active-low: the line is
+// low while the button is held (internal pull-up otherwise). Kept
+// deliberately dumb — edge detection, debounce, and long-press all
+// live in Tick(). The host-test build compiles this out entirely.
+void Buttons::PollHardwareGpios() {
+  const gpio_num_t pins[kButtonCount] = {tether::m5::board::kPinButtonPtt,
+                                         tether::m5::board::kPinButtonMenu};
+  for (size_t i = 0; i < kButtonCount; ++i) {
+    if (pins[i] == GPIO_NUM_NC)
+      continue;
+    const bool pressed = (gpio_get_level(pins[i]) == 0);
+    if (state_[i].raw_pressed != pressed) {
+      state_[i].raw_pressed = pressed;
+      state_[i].last_raw_change_at_ms = now_ms_;
+      state_[i].pending_change = true;
+    }
+  }
+}
+#endif
 
 void Buttons::SimulatePressForTest(Button b) {
   size_t i = static_cast<size_t>(b);

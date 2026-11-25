@@ -12,7 +12,7 @@ builds for either board and the pin assignment is data-driven.
 | Variant | Kconfig | Board header | Display | I/O expander | Audio bus | Hardware mod | Buttons |
 |---|---|---|---|---|---|---|---|
 | ThinkNode M5 (ELECROW) | `CONFIG_TETHER_BOARD_M5` | `board_m5.h` | 1.54″ EPD (SPI) | PCA9557 (I²C) | shared I²S0 full-duplex | **required** (GPS + buzzer removal) | 2 (GPIO 21 + 14) |
-| LilyGO T3-S3 MVSR | `CONFIG_TETHER_BOARD_T3S3_MVSR` | `board_t3s3_mvsr.h` | 0.96″ SSD1306 OLED (I²C) | none (direct GPIO LED) | 2 separate I²S peripherals | **none** | 1 (BOOT) + external PTT |
+| LilyGO T3-S3 MVSR | `CONFIG_TETHER_BOARD_T3S3_MVSR` | `board_t3s3_mvsr.h` | 0.96″ SSD1306 OLED (I²C) | none (direct GPIO LED) | 2 separate I²S peripherals | **none** | BOOT = PTT (+ optional external menu on GPIO 4) |
 
 ## Selecting a variant at build time
 
@@ -78,25 +78,33 @@ The pin map (`board_t3s3_mvsr.h`) targets **V1.1** with
 kI2sStd` and wire `kPinI2sBclk = GPIO_NUM_47` (the MSM261 BCLK pad);
 the I²S-standard init path in `i2s_mic.cpp` handles the rest.
 
-### External PTT button (required)
+### Buttons: BOOT is PTT (deployment decision, 2026-11-25)
 
-The MVSR backplate has only the **BOOT** button (GPIO 0). Tether
-needs PTT + Menu. Wire an **external PTT button to GPIO 4**:
+The MVSR backplate has only the **BOOT** button (GPIO 0). Rather than
+requiring an external PTT paddle, **BOOT is repurposed as PTT** —
+push to record, release to enqueue + transmit — so the board works
+with zero external wiring:
+
+- GPIO 0 → `kPinButtonPtt` (BOOT: push to record, release to send)
+- GPIO 4 → `kPinButtonMenu` (OPTIONAL external menu/cycle button;
+  unwired = no menu)
+
+Both are active-low; `buttons.Init` configures the internal pull-up,
+so no external resistor is needed. The GPIOs are polled at 10 ms by
+the debounce task (no edge interrupts).
+
+⚠️ GPIO 0 is the ESP32-S3 bootloader strap. Holding BOOT while
+resetting still enters the ROM bootloader (the flash/recovery path is
+unchanged); holding BOOT during normal operation is a PTT press.
+
+Optional menu wiring:
 
 ```
    GPIO 4  ─────┐
-                ├── [ PTT button ] ──── GND
+                ├── [ Menu button ] ──── GND
                 │
    (internal pull-up enabled by buttons.Init)
 ```
-
-- GPIO 4 → `kPinButtonPtt` (PTT: push to record, release to send)
-- GPIO 0 → `kPinButtonMenu` (BOOT: short press = cycle conversation,
-  long press = settings)
-
-Both are active-low; `buttons.Init` enables the internal pull-up, so
-no external resistor is needed. A panel-mount PTT button on a cable
-to a 2-pin header (GPIO 4 + GND) is the recommended assembly.
 
 ### Peripherals the MVSR exposes (and Tether uses)
 

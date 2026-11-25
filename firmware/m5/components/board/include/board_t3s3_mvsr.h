@@ -132,15 +132,22 @@ constexpr gpio_num_t kPinAmpSdMode = GPIO_NUM_38; // shutdown mode
 
 // ── Buttons ──────────────────────────────────────────────────────────
 //
-// The MVSR backplate has only BOOT (GPIO 0). Tether needs PTT +
-// Menu. PTT is an EXTERNAL button wired to GPIO 4 (a free GPIO with
-// no conflicts); BOOT is Menu/cycle. Both are active-low with the
-// internal pull-up enabled (buttons.Init enables the pull-up).
+// The MVSR backplate has only BOOT (GPIO 0). Per the deployment
+// decision (2026-11-25), BOOT is **repurposed as PTT** — push to
+// record, release to enqueue + transmit — so the board is usable
+// with zero external wiring. Menu/cycle moves to the external
+// button header on GPIO 4 (optional; unwired = no menu).
 //
-// External PTT wiring: one side of the button to GPIO 4, the other
-// to GND. See docs/VARIANTS.md for the full wiring diagram.
-constexpr gpio_num_t kPinButtonPtt = GPIO_NUM_4;  // EXTERNAL button
-constexpr gpio_num_t kPinButtonMenu = GPIO_NUM_0; // BOOT button
+// ⚠️ GPIO 0 is the ESP32-S3 bootloader strap: holding BOOT while
+// pressing RESET (or power-cycling) still enters the ROM bootloader
+// as usual — that remains the recovery/flash path. Holding BOOT
+// during normal operation is simply a PTT press (the app has full
+// control of GPIO 0 once running).
+//
+// External menu wiring (optional): one side of the button to GPIO 4,
+// the other to GND. See docs/VARIANTS.md for the full wiring diagram.
+constexpr gpio_num_t kPinButtonPtt = GPIO_NUM_0;  // BOOT button (repurposed)
+constexpr gpio_num_t kPinButtonMenu = GPIO_NUM_4; // EXTERNAL button (optional)
 constexpr uint32_t kButtonActiveLow = 0;          // GPIO low = pressed
 
 // ── Power / battery / vibration motor ────────────────────────────────

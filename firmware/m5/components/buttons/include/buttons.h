@@ -113,6 +113,13 @@ public:
   // the public API; do not call from user code.
   bool IsDebounceTaskRunningForTask() const { return task_running_; }
 
+#ifndef TETHER_M5_HOST_TEST
+  // Hardware build only: sample the button GPIOs (board.h pins) into
+  // the raw state. Called by the debounce task every period; exposed
+  // publicly only so the task entry (a free function) can reach it.
+  void PollHardwareGpios();
+#endif
+
 private:
   // Per-button state. The M5 has 2 physical buttons.
   struct PinState {
