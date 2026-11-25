@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,7 @@ import (
 	"github.com/jbutlerdev/tether/go/internal/radio"
 	"github.com/jbutlerdev/tether/go/internal/stt"
 	"github.com/jbutlerdev/tether/go/internal/tts"
+	"github.com/jbutlerdev/tether/go/internal/webui"
 	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 )
 
@@ -79,6 +81,16 @@ type DaemonConfig struct {
 	SenderID uint32
 	// TargetID is the M5 node id (0xFFFF = broadcast) for UI_UPDATEs.
 	TargetID uint32
+	// SerialPort is the USB-serial device behind the bridge radio
+	// (display-only; shown on the web console's bridge card).
+	SerialPort string
+	// Web configures the operator web console (link state of both
+	// radios, envelope traffic, STT transcripts). The zero value
+	// (empty Addr) disables the console. When enabled, the daemon
+	// creates a webui.Bus, wraps the bridge radio in a
+	// webui.TelemetryRadio, hooks the pipeline's OnTranscript, and
+	// Run serves the console until ctx is canceled.
+	Web webui.Config
 }
 
 // Daemon is the wired-up Tether base station. Construct with
@@ -93,6 +105,8 @@ type Daemon struct {
 	store    conv.Store
 	recv     *radio.Receiver
 	logger   *slog.Logger
+	bus      *webui.Bus
+	webSrv   *webui.Server
 
 	// msgID is the monotonic downlink (TTS) message id. Uplink
 	// message ids come from the M5; conv.Sync uses its own counter.
@@ -125,11 +139,32 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	}
 	d := &Daemon{
 		cfg:    cfg,
-		bridge: cfg.Bridge,
 		store:  cfg.Store,
 		logger: logger,
-		mux:    radio.NewMux(cfg.Bridge),
 	}
+
+	// Operator web console (optional): create the telemetry bus and
+	// wrap the bridge radio so every Send/Receive on the single
+	// shared radio path is published to the console. When disabled
+	// the bridge is used unwrapped (zero overhead).
+	bridge := cfg.Bridge
+	if cfg.Web.Addr != "" {
+		d.bus = webui.NewBus(0, 0)
+		bridge = webui.NewTelemetryRadio(cfg.Bridge, d.bus)
+		// The transport was opened + initialised by the wiring
+		// layer before wrapping, so the TelemetryRadio never sees
+		// the Init call — mark it live here.
+		d.bus.SetBridgeConnected(cfg.SerialPort, true)
+		srvCfg := cfg.Web
+		srvCfg.Logger = logger
+		srv, err := webui.NewServer(srvCfg, d.bus)
+		if err != nil {
+			return nil, fmt.Errorf("tetherd: web console: %w", err)
+		}
+		d.webSrv = srv
+	}
+	d.bridge = bridge
+	d.mux = radio.NewMux(bridge)
 	d.msgID.Store(1)
 
 	// forge voice pipeline. Its Radio is the downlink adapter that
@@ -138,14 +173,28 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	// AckRadio means the downlink Sender's Receive-based ACK loop
 	// does not race the uplink Receiver for the bridge's single RX
 	// path.
+	var onTranscript func(forge.TranscriptEvent)
+	if d.bus != nil {
+		onTranscript = func(ev forge.TranscriptEvent) {
+			d.bus.RecordTranscript(webui.TranscriptEntry{
+				ConversationID: hex.EncodeToString(ev.ConversationID),
+				MessageID:      ev.MessageID,
+				Text:           ev.Text,
+				DurationMs:     ev.Duration.Milliseconds(),
+				Error:          errString(ev.Err),
+			})
+		}
+	}
+
 	d.pipeline = forge.NewPipeline(forge.PipelineConfig{
-		Forge:  cfg.Forge,
-		STT:    cfg.STT,
-		TTS:    cfg.TTS,
-		Codec:  cfg.Codec,
-		Store:  cfg.Store,
-		Radio:  &downlinkAdapter{d: d},
-		Logger: logger,
+		Forge:        cfg.Forge,
+		STT:          cfg.STT,
+		TTS:          cfg.TTS,
+		Codec:        cfg.Codec,
+		Store:        cfg.Store,
+		Radio:        &downlinkAdapter{d: d},
+		Logger:       logger,
+		OnTranscript: onTranscript,
 	})
 
 	// Uplink receiver: reassembles M5 mic fragments → pipeline. It
@@ -190,17 +239,22 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.cancel()
 	defer d.mux.Close()
 
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
+	goroutines := 3
 	go func() { errCh <- d.mux.Run(d.ctx) }()
 	go func() { errCh <- d.recv.Run(d.ctx) }()
 	go func() { errCh <- d.sync.Run(d.ctx) }()
+	if d.webSrv != nil {
+		goroutines++
+		go func() { errCh <- d.webSrv.Start(d.ctx) }()
+	}
 
 	d.logger.Info("tetherd: running")
 	defer d.logger.Info("tetherd: stopped")
 
-	// Block until the context is canceled. All three goroutines exit
-	// on ctx.Done(); a cancel is not an error.
-	for i := 0; i < 3; i++ {
+	// Block until the context is canceled. All goroutines exit on
+	// ctx.Done(); a cancel is not an error.
+	for i := 0; i < goroutines; i++ {
 		if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("tetherd: %w", err)
 		}
@@ -211,6 +265,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 // Pipeline returns the forge voice pipeline. Callers (tests, the CLI)
 // use it to create sessions and subscribe to SSE streams.
 func (d *Daemon) Pipeline() *forge.Pipeline { return d.pipeline }
+
+// errString renders an error as a loggable string, "" for nil.
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
 
 // handleUplink is the receiver's OnMessage: hand the reassembled Opus
 // to the forge pipeline (STT → forge POST).

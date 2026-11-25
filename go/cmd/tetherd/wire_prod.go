@@ -35,6 +35,7 @@ import (
 	"github.com/jbutlerdev/tether/go/internal/serial"
 	"github.com/jbutlerdev/tether/go/internal/stt"
 	"github.com/jbutlerdev/tether/go/internal/tts"
+	"github.com/jbutlerdev/tether/go/internal/webui"
 )
 
 // wireDependencies constructs production (or fallback-mock)
@@ -89,6 +90,16 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	// Conversation store (in-memory for v1).
 	store := conv.NewMemStore()
 
+	// Operator web console (optional; [web] enabled = true).
+	var webCfg webui.Config
+	if cfg.Web.Enabled {
+		sttHealth := cfg.Web.STTHealthURL
+		if sttHealth == "" {
+			sttHealth = cfg.Voice.STTURL
+		}
+		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth}
+	}
+
 	dc := DaemonConfig{
 		Bridge:     bridge,
 		Store:      store,
@@ -101,6 +112,8 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		MaxRetry:   0, // use Sender default (5)
 		SenderID:   0x0002,
 		TargetID:   0xFFFF,
+		SerialPort: cfg.Serial.Port,
+		Web:        webCfg,
 	}
 	cleanup := func() {
 		bridgeCleanup()

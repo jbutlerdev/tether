@@ -66,6 +66,24 @@ type IncomingAudio struct {
 	CompletedAt time.Time
 }
 
+// TranscriptEvent describes one STT run over an uplink mic clip.
+// The operator web console subscribes to these (via
+// PipelineConfig.OnTranscript) to maintain its transcription log;
+// Err is set when the voice service failed for this clip.
+type TranscriptEvent struct {
+	// ConversationID is the 16-byte conversation id of the clip.
+	ConversationID []byte
+	// MessageID is the per-conversation monotonic id.
+	MessageID uint32
+	// Text is the recognised text (trimmed). Empty when Err is
+	// set or the clip transcribed to silence.
+	Text string
+	// Duration is how long the STT call took.
+	Duration time.Duration
+	// Err is the STT failure, if any.
+	Err error
+}
+
 // Radio is the subset of radio.Radio the pipeline uses. The
 // Pipeline hands one protocolpb.Envelope at a time to Send (a
 // TTS_DATA or TTS_END packet with the ConversationId set); the
@@ -97,6 +115,11 @@ type PipelineConfig struct {
 	Radio Radio
 	// Logger is the structured logger. Defaults to slog.Default().
 	Logger *slog.Logger
+	// OnTranscript is an optional observer invoked once per STT
+	// run from HandleIncomingAudio — on success AND on failure —
+	// with the recognised text and timing. The webui console uses
+	// it for the transcription log. Nil means no observer.
+	OnTranscript func(TranscriptEvent)
 	// Profile is the agent profile to use for auto-resume
 	// (when a session_expired event fires). Defaults to
 	// "coder".
@@ -235,7 +258,17 @@ func (p *Pipeline) HandleIncomingAudio(ctx context.Context, audio *IncomingAudio
 		float[i] = float32(s) / 32768.0
 	}
 	// STT.
+	sttStart := time.Now()
 	text, err := p.cfg.STT.Transcribe(ctx, float, p.cfg.Codec.SampleRate())
+	if p.cfg.OnTranscript != nil {
+		p.cfg.OnTranscript(TranscriptEvent{
+			ConversationID: append([]byte(nil), audio.ConversationID...),
+			MessageID:      audio.MessageID,
+			Text:           strings.TrimSpace(text),
+			Duration:       time.Since(sttStart),
+			Err:            err,
+		})
+	}
 	if err != nil {
 		return fmt.Errorf("forge: stt: %w", err)
 	}

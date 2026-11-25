@@ -138,3 +138,12 @@ output = "stderr"
 # Set to false to disable the interactive TUI. Useful in
 # headless/systemd deployments.
 enabled = true
+
+# ── Operator web console ─────────────────────────────────────────────
+# Serves the base-station console: connection state of both radios
+# (RAK4631 bridge + handheld), a rolling LoRa envelope traffic log,
+# and the STT transcription log.
+[web]
+enabled = true
+addr = "0.0.0.0:8430"
+# stt_health_url = "http://10.10.199.51:5093"  # defaults to [voice] stt_url

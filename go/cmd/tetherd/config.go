@@ -23,6 +23,18 @@ type Config struct {
 	TTS           TTSConfig           `toml:"tts"`
 	Audio         AudioConfig         `toml:"audio"`
 	Conversations ConversationsConfig `toml:"conversations"`
+	Web           WebConfig           `toml:"web"`
+}
+
+// WebConfig is the operator web console (link state of both radios,
+// LoRa envelope traffic, STT transcripts). When Enabled, tetherd
+// serves the console on Addr.
+type WebConfig struct {
+	Enabled bool   `toml:"enabled"`
+	Addr    string `toml:"addr"` // e.g. "0.0.0.0:8430"
+	// STTHealthURL is probed at <url>/health for the console's STT
+	// card. Empty falls back to [voice] stt_url.
+	STTHealthURL string `toml:"stt_health_url"`
 }
 
 // SerialConfig is the USB-serial port to the RAK4631 bridge.
@@ -120,6 +132,10 @@ func defaultConfig() *Config {
 			MaxActive:      16,
 			HistoryPerConv: 50,
 			DefaultVolume:  0.6,
+		},
+		Web: WebConfig{
+			Enabled: false,
+			Addr:    "0.0.0.0:8430",
 		},
 	}
 }

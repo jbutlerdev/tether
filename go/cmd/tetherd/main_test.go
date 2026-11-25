@@ -27,6 +27,7 @@ import (
 	"github.com/jbutlerdev/tether/go/internal/serial"
 	"github.com/jbutlerdev/tether/go/internal/stt"
 	"github.com/jbutlerdev/tether/go/internal/tts"
+	"github.com/jbutlerdev/tether/go/internal/webui"
 	"github.com/jbutlerdev/tether/go/pkg/protocol"
 	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 )
@@ -349,4 +350,120 @@ func decodeConvInfo(t *testing.T, payload []byte) *protocolpb.ConvInfo {
 		t.Fatalf("unmarshal convinfo: %v", err)
 	}
 	return ci
+}
+
+// TestDaemon_WebConsole verifies the optional operator console wires
+// in: the bridge is wrapped in telemetry, uplink transcripts reach
+// the bus, and a nil Web config leaves the daemon unwrapped.
+func TestDaemon_WebConsole(t *testing.T) {
+	t.Parallel()
+	bridge, _ := serial.NewLoopbackPair()
+	store := conv.NewMemStore()
+	fc := forge.NewMockClient()
+	defer fc.Close()
+	c := codec.NewMock()
+
+	d, err := NewDaemon(DaemonConfig{
+		Bridge:     bridge,
+		Store:      store,
+		Forge:      fc,
+		STT:        stt.NewMock(),
+		TTS:        tts.NewMock(),
+		Codec:      c,
+		AckTimeout: 200 * time.Millisecond,
+		MaxRetry:   2,
+		SenderID:   0x0002,
+		TargetID:   0xFFFF,
+		Web:        webui.Config{Addr: "127.0.0.1:0"},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	if d.bus == nil || d.webSrv == nil {
+		t.Fatal("web console enabled but bus/server not created")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = d.Run(ctx) }()
+
+	sessionID, err := fc.CreateSession(ctx, "coder")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := d.Pipeline().HandleSSESubscribe(ctx, sessionID); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	convID := forge.SessionToConvID16(sessionID)
+
+	// Uplink: deliver a reassembled mic clip straight to the
+	// receiver's OnMessage; the transcript must land on the bus.
+	pcm := sine(1600)
+	opus, err := encodePCM(c, pcm)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if err := d.pipeline.HandleIncomingAudio(ctx, &forge.IncomingAudio{
+		ConversationID: convID[:],
+		MessageID:      7,
+		Payload:        opus,
+		CompletedAt:    time.Now(),
+	}); err != nil {
+		t.Fatalf("HandleIncomingAudio: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snap := d.bus.Snapshot()
+		if len(snap.Transcripts) >= 1 {
+			if snap.Transcripts[0].MessageID != 7 || snap.Transcripts[0].Text == "" {
+				t.Errorf("transcript row: %+v", snap.Transcripts[0])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transcript never reached the bus: %+v", snap)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Traffic: a send on the (wrapped) bridge yields a tx row.
+	env := &protocolpb.Envelope{
+		ProtocolVersion: 1,
+		SenderId:        &protocolpb.NodeId{Value: 0x0002},
+		TargetId:        &protocolpb.NodeId{Value: 0xFFFF},
+		ConversationId:  convID[:],
+		MessageId:       9,
+		MsgType:         protocolpb.MsgType_MSG_TYPE_DATA,
+		Payload:         []byte{1, 2, 3},
+	}
+	if err := d.bridge.Send(ctx, env); err != nil {
+		t.Fatalf("bridge send: %v", err)
+	}
+	snap := d.bus.Snapshot()
+	found := false
+	for _, e := range snap.Traffic {
+		if e.Dir == "tx" && e.MessageID == 9 && e.OK {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("tx row for msg 9 not on the bus: %+v", snap.Traffic)
+	}
+
+	// Disabled console: bridge must NOT be wrapped.
+	d2, err := NewDaemon(DaemonConfig{
+		Bridge:   bridge,
+		Store:    store,
+		Forge:    fc,
+		STT:      stt.NewMock(),
+		TTS:      tts.NewMock(),
+		Codec:    c,
+		SenderID: 0x0002, TargetID: 0xFFFF,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon (web off): %v", err)
+	}
+	if d2.bus != nil || d2.webSrv != nil {
+		t.Error("web console disabled but bus/server created")
+	}
 }
