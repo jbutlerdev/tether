@@ -151,7 +151,7 @@ function esc(x) { return String(x ?? '').replace(/[&<>"]/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
 let view = (location.hash === '#/map') ? 'map' : 'console';
-let map = null, tileLayer = null, markerLayer = null, lastNodesJson = '', lastTranscriptKey = '';
+let map = null, tileLayer = null, tilesUrlUsed = '', markerLayer = null, lastNodesJson = '', lastTranscriptKey = '';
 const OSM_CDN = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
 function showView(v) {
@@ -169,6 +169,7 @@ function ensureMap() {
   map = L.map('map', { zoomControl: true, attributionControl: true })
          .setView([42.042, -71.121], 15);   // Easton MA default; fitBounds overrides
   const tiles = (window._lastState && window._lastState.tiles_url) || OSM_CDN;
+  tilesUrlUsed = tiles;
   tileLayer = L.tileLayer(tiles, {
     attribution: '&copy; OpenStreetMap contributors',
     maxZoom: 19, maxNativeZoom: 18,
@@ -200,9 +201,13 @@ function renderMap(s) {
   if (!map) return;
   // Swap the tile source if the daemon's answer arrives after init
   // (map is built on first view switch, possibly before /api/state).
+  // Track the URL ourselves: Leaflet keeps the template in _url, NOT
+  // options.url, so comparing options.url was always-true and the
+  // layer got torn down + rebuilt every poll — the visible tile flash.
   const want = s.tiles_url || OSM_CDN;
-  if (tileLayer && tileLayer.options.url !== want) {
+  if (tileLayer && tilesUrlUsed !== want) {
     map.removeLayer(tileLayer);
+    tilesUrlUsed = want;
     tileLayer = L.tileLayer(want, { attribution: '&copy; OpenStreetMap contributors',
       maxZoom: 19, maxNativeZoom: 18 }).addTo(map);
   }
