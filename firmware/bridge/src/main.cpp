@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 
 #include "frame.h"
 #include "lora.h"
@@ -56,6 +57,12 @@ constexpr uint32_t kPinSx1262Busy = 46;  // P0.46, SX1262 BUSY
 // runtime before setup()).
 std::shared_ptr<tether::bridge::SerialLink> g_link;
 
+#ifdef TETHER_BEACON
+// Beacon bring-up diagnostic: file-scope radio so loop() can tx without
+// touching USB or the watchdog at all.
+std::shared_ptr<tether::bridge::LoRaRadio> g_beacon_radio;
+#endif
+
 // ArduinoHardwareSerial wraps Arduino's Serial (the USB CDC port)
 // as a SerialPort for the SerialLink. The RAK4631's native USB port
 // appears as /dev/ttyACM0 on the host.
@@ -66,12 +73,34 @@ std::shared_ptr<tether::bridge::SerialLink> g_link;
 // does not bind. available/readBytes/write are all Stream/Print.
 class ArduinoHardwareSerial : public tether::bridge::SerialPort {
 public:
-  explicit ArduinoHardwareSerial(Stream &serial) : serial_(serial) {}
+  explicit ArduinoHardwareSerial(Stream &serial) : serial_(serial) {
+    // Bounded Stream timeouts: the nRF52 core's available() can report
+    // bytes that read() then does not yield (see meshtastic
+    // src/mesh/StreamAPI.cpp: "this can happen on rf52 adafruit
+    // arduino"). A 2 ms ceiling makes any such lie survivable.
+    serial_.setTimeout(2);
+  }
 
   size_t Available() const override { return serial_.available(); }
 
   size_t Read(uint8_t *out, size_t len) override {
-    return serial_.readBytes(out, len);
+    // Deliberately NOT Stream::readBytes(out, len): readBytes blocks
+    // until the FULL len bytes arrive, and with the nRF52 core's flaky
+    // available() that can mean forever — loop() hangs and the 4 s
+    // hardware watchdog resets the board (observed on real hardware
+    // 2026-11-25: opening the CDC port on the host started an exact
+    // 4.1 s disconnect/re-enumerate cycle). Stream::read() returns -1
+    // immediately when the rx queue is empty, which is the read
+    // discipline Meshtastic's own console uses.
+    size_t got = 0;
+    while (got < len) {
+      const int c = serial_.read();
+      if (c < 0) {
+        break;
+      }
+      out[got++] = static_cast<uint8_t>(c);
+    }
+    return got;
   }
 
   void Write(std::span<const uint8_t> bytes) override {
@@ -85,10 +114,37 @@ private:
 } // namespace
 
 void setup() {
+#ifdef TETHER_BRINGUP
+  // Blink sanity FIRST, before anything can hang: RAK4631 RGB LED green=
+  // P1.03 (Arduino 35), blue=P1.04 (36), active-high (meshtastic
+  // variants/nrf52840/rak4631/variant.h). Green solid = entered setup().
+  pinMode(35, OUTPUT);
+  pinMode(36, OUTPUT);
+  digitalWrite(35, HIGH);
+#endif
   // USB-Serial at 921 600 baud (research.md §13.5 / frame.h).
   Serial.begin(921600);
   delay(100);
   Serial.println("tether: bridge boot");
+
+#ifdef TETHER_BEACON
+  // Beacon diagnostic: prove the image executes by putting a LoRa packet on
+  // the air every second, observable on the paired tether handheld. No USB,
+  // no watchdog involvement.
+  {
+    auto backend = tether::bridge::MakeRadioLibBackend(
+        kPinSx1262Nss, kPinSx1262Reset, kPinSx1262Dio1, kPinSx1262Busy, SPI);
+    g_beacon_radio = std::make_shared<tether::bridge::LoRaRadio>(backend);
+    g_beacon_radio->Init(tether::bridge::Preset::Default());
+    g_beacon_radio->SetChannel(0);
+  }
+  return;
+#endif
+
+#ifdef TETHER_BRINGUP
+  return;
+#endif
+
 
   // Configure and START the nRF52840 hardware watchdog. Previously
   // loop() wrote the reload magic to NRF_WDT->RR[0] every second, but
@@ -119,6 +175,35 @@ void setup() {
   Serial.println("tether: bridge ready");
 }
 
+#ifdef TETHER_BEACON
+void loop() {
+  static uint32_t last = 0;
+  static uint32_t seq = 0;
+  if (millis() - last >= 1000) {
+    last = millis();
+    if (g_beacon_radio) {
+      const std::string payload = "TETHER_BEACON " + std::to_string(seq++);
+      g_beacon_radio->Transmit(std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t *>(payload.data()), payload.size()));
+    }
+  }
+  delay(10);
+}
+#endif
+
+#ifdef TETHER_BRINGUP
+void loop() {
+  static uint32_t last = 0;
+  if (millis() - last > 1000) {
+    last = millis();
+    Serial.println("tether: bringup alive");
+    digitalWrite(36, !digitalRead(36)); // blue heartbeat 1 Hz
+  }
+  delay(10);
+}
+#endif
+
+#if !defined(TETHER_BRINGUP) && !defined(TETHER_BEACON)
 void loop() {
   static uint32_t last_feed_ms = 0;
 
@@ -141,3 +226,4 @@ void loop() {
     *wdt_rr = 0x6E524635u;
   }
 }
+#endif

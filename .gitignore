@@ -42,3 +42,4 @@ go/tools/tether-loopback/tether-loopback
 go/tools/tether-e2e/tether-e2e
 go/tools/tether-voice-test/tether-voice-test
 go/tools/tether-matrix-test/tether-matrix-test
+firmware/bridge-mesh/out/
