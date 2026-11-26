@@ -174,13 +174,20 @@ drive (bootloader 0.4.3, `239a:0029`) and the core's **serial DFU bootloader**
 
 4. **The 4-second reset loop bug (fixed 2026-11-25):** opening the bridge's
    CDC port on the host started an exact 4.1 s USB disconnect/re-enumerate
-   cycle — the hardware watchdog eating a hung `loop()`. `ArduinoHardwareSerial::Read`
-   used `Stream::readBytes(buf, 64)`, which blocks until **all 64 bytes**
-   arrive, and the nRF52 core's `available()` is known to report phantom
-   bytes (Meshtastic's own `StreamAPI.cpp` comments it: *"this can happen on
-   rf52 adafruit arduino"*). The fix reads one byte at a time via
-   `read()` (returns -1 immediately when empty), the discipline Meshtastic's
-   console uses; see the comment in `src/main.cpp`. Any new serial path on
+   cycle. Culprit: **the S140 softdevice owns WDT0** — direct writes to
+   `NRF_WDT` (0x40010000) are silently ignored, so our feed never reloaded
+   the counter and the watchdog fired at exactly CRV (4 s) whenever the
+   bridge got busy. Proof: the identical build with the WDT compiled out
+   ran its 500 ms heartbeat flawlessly with the port open. The bridge now
+   uses **WDT1 (0x4002A000)**, which is free (`-DTETHER_WDT1` selects it;
+   keep that in any new production env). Two latent hazards were fixed on
+   the way there and must not be reverted either:
+   - `ArduinoHardwareSerial::Read` must never use `Stream::readBytes`
+     (blocks until the FULL chunk arrives); read one byte at a time.
+   - `read()` must never be called without a preceding `available() > 0`
+     (a read against the core's empty rx queue can block forever — see
+     Meshtastic's `StreamAPI.cpp` comment: *"this can happen on rf52
+     adafruit arduino"*). Any new serial path on
    this core must follow it.
 
 ## Environments
@@ -190,3 +197,4 @@ drive (bootloader 0.4.3, `239a:0029`) and the core's **serial DFU bootloader**
 | `tether_beacon` | `-DTETHER_BEACON` | no USB, no WDT; LoRa beacon every 1 s — first-flight boot proof |
 | `tether_bridge` | — | production bridge (serial ↔ LoRa, 4 s HW WDT) |
 | `tether_bridge_hb` | `-DTETHER_NO_WDT -DTETHER_HB` | diagnostics: prints `hb <ms>` every 500 ms, WDT off |
+| `tether_bridge_wdt1` | `-DTETHER_WDT1` | **production + working watchdog** (WDT1; the default env's WDT0 is S140-owned and misfires) |

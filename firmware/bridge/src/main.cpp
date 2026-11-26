@@ -93,7 +93,12 @@ public:
     // immediately when the rx queue is empty, which is the read
     // discipline Meshtastic's own console uses.
     size_t got = 0;
-    while (got < len) {
+    // available() is re-checked before EVERY byte: on this core a
+    // read() issued against an empty rx queue can block indefinitely
+    // (Meshtastic's console code never calls read() without a
+    // preceding available()>0). A single read() past the last real
+    // byte would hang loop() straight into the 4 s hardware watchdog.
+    while (got < len && serial_.available() > 0) {
       const int c = serial_.read();
       if (c < 0) {
         break;
@@ -110,6 +115,8 @@ public:
 private:
   Stream &serial_;
 };
+
+volatile uint32_t *g_wdt = nullptr; // set in setup()
 
 } // namespace
 
@@ -152,11 +159,22 @@ void setup() {
   // nothing. With the counter configured here (4 s at 32.768 kHz
   // LFCLK, RR[0] enabled, run-in-sleep + run-in-halt), the reload
   // writes in loop() actually feed it.
-  NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) |
-                    (WDT_CONFIG_HALT_Run << WDT_CONFIG_HALT_Pos);
-  NRF_WDT->CRV = 4 * 32768;         // 4 s timeout
-  NRF_WDT->RREN = WDT_RREN_RR0_Msk; // reload register 0 enabled
-  NRF_WDT->TASKS_START = 1;
+#ifdef TETHER_WDT1
+  // WDT1 (0x4002A000): free. WDT0 is owned by the S140 softdevice —
+  // writes to its registers are silently ignored, so feeding WDT0 never
+  // reloads the counter and it fires at exactly CRV (4.1 s reset cycle
+  // observed 2026-11-25 whenever the host opened the CDC port).
+  constexpr uint32_t kWdtBase = 0x4002A000u;
+#else
+  constexpr uint32_t kWdtBase = 0x40010000u;
+#endif
+  g_wdt = reinterpret_cast<volatile uint32_t *>(kWdtBase);
+  volatile uint32_t *wdt = g_wdt;
+  wdt[0x50C / 4] = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) |
+                   (WDT_CONFIG_HALT_Run << WDT_CONFIG_HALT_Pos); // CONFIG
+  wdt[0x504 / 4] = 4 * 32768;                                   // CRV
+  wdt[0x508 / 4] = WDT_RREN_RR0_Msk;                            // RREN
+  wdt[0x000 / 4] = 1;                                           // TASKS_START
 
   // Construct the LoRa radio: RadioLib backend on the RAK4631's
   // hardware SPI bus, wrapped in LoRaRadio.
@@ -220,10 +238,9 @@ void loop() {
   const uint32_t now = millis();
   if (now - last_feed_ms >= kWatchdogFeedPeriodMs) {
     last_feed_ms = now;
-    volatile uint32_t *wdt_rr =
-        reinterpret_cast<volatile uint32_t *>(0x40010600u);
+    // RR[0] at +0x600; reload magic "nRF5".
     // cppcheck-suppress redundantAssignment
-    *wdt_rr = 0x6E524635u;
+    g_wdt[0x600 / 4] = 0x6E524635u;
   }
 }
 #endif

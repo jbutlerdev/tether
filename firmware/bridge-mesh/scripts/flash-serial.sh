@@ -24,8 +24,12 @@ ENV="${1:-tether_bridge}"
 VER="2.7.26.54e0d8d"
 PKG="$MESHFW/.pio/build/$ENV/firmware-$ENV-$VER.zip"
 NRFUTIL="$HOME/.platformio/packages/tool-adafruit-nrfutil"
-PYTHON="${PYTHON:-$(command -v python3 || echo "$HOME/esp/bin/python")}"
-[ -x "$PYTHON" ] || PYTHON=python3
+if [ -z "${PYTHON:-}" ]; then
+  for cand in python3 "$HOME/esp/bin/python" /tmp/esp/bin/python; do
+    if "$cand" -c "import serial" 2>/dev/null; then PYTHON="$cand"; break; fi
+  done
+  PYTHON="${PYTHON:-python3}"
+fi
 
 [ -f "$PKG" ] || { echo "no DFU package $PKG — run scripts/build.sh -e $ENV first" >&2; exit 1; }
 
@@ -38,7 +42,7 @@ usb_id() {
   echo none
 }
 
-port=$(APP_PORT:-)
+port=${APP_PORT:-}
 if [ -z "$port" ]; then
   port=$(ls /dev/ttyACM* 2>/dev/null | head -n +2 | tail -1 || true)   # heuristic: RAK is the later ACM
   [ -n "$port" ] || port=/dev/ttyACM1
