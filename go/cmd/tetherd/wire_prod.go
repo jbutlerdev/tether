@@ -25,6 +25,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -50,9 +51,14 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	// Serial transport (real).
 	var bridge radio.Radio
 	var bridgeCleanup func()
+	// Reason the real serial bridge is absent (empty = healthy).
+	// Surfaced on the console bridge card so a loopback fallback
+	// can never masquerade as a connected board.
+	var bridgeErr string
 	port, err := serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud)
 	if err != nil {
 		logger.Warn("tetherd: serial port open failed, using loopback", "err", err, "port", cfg.Serial.Port)
+		bridgeErr = fmt.Sprintf("serial %s: %v", cfg.Serial.Port, err)
 		a, _ := serial.NewLoopbackPair()
 		bridge = a
 		bridgeCleanup = func() { a.Close() }
@@ -65,6 +71,7 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		})
 		if err := transport.Init(context.Background(), defaultPreset()); err != nil {
 			logger.Warn("tetherd: serial transport init failed, using loopback", "err", err)
+			bridgeErr = fmt.Sprintf("serial %s: transport init: %v", cfg.Serial.Port, err)
 			port.Close()
 			a, _ := serial.NewLoopbackPair()
 			bridge = a
@@ -97,7 +104,7 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		if sttHealth == "" {
 			sttHealth = cfg.Voice.STTURL
 		}
-		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth}
+		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth, BridgeError: bridgeErr}
 	}
 
 	dc := DaemonConfig{

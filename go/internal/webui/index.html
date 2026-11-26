@@ -107,12 +107,13 @@ async function tick() {
   const stale = b.connected && b.last_frame_at &&
                 (Date.now() - new Date(b.last_frame_at)) / 1000 > BRIDGE_STALE_S;
   pill(document.getElementById('bridge-pill'),
-       !b.connected ? 'err' : stale ? 'warn' : 'ok',
-       !b.connected ? 'down' : stale ? 'idle' : 'online');
+       b.error ? 'err' : !b.connected ? 'err' : stale ? 'warn' : 'ok',
+       b.error ? 'port error' : !b.connected ? 'down' : stale ? 'idle' : 'online');
   kv(document.getElementById('bridge-kv'), [
     ['port', b.port || '—'], ['tx / rx', b.frames_sent + ' / ' + b.frames_recv],
     ['errors', b.send_errors + ' / ' + b.receive_errors],
     ['last frame', ago(b.last_frame_at)],
+    ...(b.error ? [['why', b.error]] : []),
     ...(b.last_error ? [['last err', b.last_error]] : [])]);
 
   const m = s.m5;

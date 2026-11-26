@@ -106,3 +106,24 @@ func TestBus_M5State(t *testing.T) {
 		t.Error("last heard not stamped")
 	}
 }
+
+// A bridge faulted at startup (serial open failed) must stay offline
+// even though a fallback transport happily "succeeds" at sends —
+// regression: console showed connected:true with no board attached.
+func TestBusBridgeErrorIsSticky(t *testing.T) {
+	b := NewBus(8, 8)
+	b.SetBridgeConnected("/dev/ttyACM1", true)
+	b.SetBridgeError("/dev/ttyACM1", "serial /dev/ttyACM1: no such file")
+	b.SetBridgeConnected("/dev/ttyACM1", true) // startup re-mark must not resurrect
+	b.RecordBridgeSend(nil)                    // fallback-pair success
+	st := b.Snapshot()
+	if st.Bridge.Connected {
+		t.Error("faulted bridge re-asserted connected")
+	}
+	if st.Bridge.Error == "" {
+		t.Error("fault reason missing")
+	}
+	if st.Bridge.Port != "/dev/ttyACM1" {
+		t.Errorf("port lost: %q", st.Bridge.Port)
+	}
+}

@@ -49,6 +49,11 @@ type TranscriptEntry struct {
 type BridgeState struct {
 	Connected     bool      `json:"connected"`
 	Port          string    `json:"port"`
+	// Error carries why the bridge is offline (e.g. the serial
+	// port failed to open at daemon start). Empty while healthy.
+	// Sticky: once faulted, synthetic activity never re-asserts
+	// liveness — tetherd re-opens the port only on restart.
+	Error         string    `json:"error,omitempty"`
 	LastFrameAt   time.Time `json:"last_frame_at,omitzero"`
 	FramesSent    uint64    `json:"frames_sent"`
 	FramesRecv    uint64    `json:"frames_recv"`
@@ -94,6 +99,7 @@ type Snapshot struct {
 type Bus struct {
 	mu          sync.Mutex
 	bridge      BridgeState
+	bridgeFault bool // sticky: port open/init failed at startup
 	m5          M5State
 	traffic     []TrafficEntry
 	transcripts []TranscriptEntry
@@ -114,11 +120,29 @@ func NewBus(maxTraffic, maxTrans int) *Bus {
 }
 
 // SetBridgeConnected records the bridge's serial port and liveness.
+// A faulted bridge (see SetBridgeError) is never re-marked live: the
+// daemon has no auto-reopen, so activity on a fallback transport must
+// not resurrect a dead "connected" claim.
 func (b *Bus) SetBridgeConnected(port string, connected bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.bridge.Port = port
-	b.bridge.Connected = connected
+	if !b.bridgeFault {
+		b.bridge.Connected = connected
+	}
+}
+
+// SetBridgeError marks the bridge offline with a human-readable
+// reason (serial port missing, transport init failed). Sticky for
+// the process lifetime; the operator restarts tetherd after fixing
+// the wiring.
+func (b *Bus) SetBridgeError(port, msg string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.bridgeFault = true
+	b.bridge.Port = port
+	b.bridge.Connected = false
+	b.bridge.Error = msg
 }
 
 // RecordBridgeSend records one outbound frame handed to the bridge.

@@ -41,6 +41,13 @@ type Config struct {
 	// (the card reports unknown).
 	STTHealthURL string
 
+	// BridgeError, when non-empty, marks the bridge card offline
+	// with this reason at startup (set by the wiring layer when
+	// the serial port failed to open and a fallback transport is
+	// keeping the pipeline alive). The card must never show a
+	// fallback-driven "connected".
+	BridgeError string
+
 	// Logger is the structured logger. Defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -71,6 +78,9 @@ func NewServer(cfg Config, bus *Bus) (*Server, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if cfg.BridgeError != "" {
+		bus.SetBridgeError("", cfg.BridgeError)
 	}
 	return &Server{cfg: cfg, bus: bus, logger: logger, startedAt: time.Now()}, nil
 }
