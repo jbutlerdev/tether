@@ -4,10 +4,13 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -216,5 +219,59 @@ func TestServer_NodesInState(t *testing.T) {
 	if len(snap.Nodes) != 2 || snap.Nodes[0].Name != "RAK bridge" ||
 		snap.Nodes[1].Kind != "handheld" {
 		t.Errorf("nodes: %+v", snap.Nodes)
+	}
+}
+
+// Offline map: /tiles/ serves the on-disk cache (whitelisted paths
+// only), /vendor/ serves embedded Leaflet, and /api/state advertises
+// the tile URL so the client stops depending on any CDN.
+func TestServer_OfflineTilesAndVendor(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "18", "43214"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte{0x89, 'P', 'N', 'G', 1, 2, 3}
+	if err := os.WriteFile(filepath.Join(dir, "18", "43214", "99999.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{Addr: "127.0.0.1:0", TilesDir: dir}, NewBus(4, 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	rec := get("/tiles/18/43214/99999.png")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), png) {
+		t.Errorf("tile: %d %q", rec.Code, rec.Body.Bytes())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
+		t.Errorf("tile ct: %s", ct)
+	}
+	if rec := get("/tiles/18/../../etc/passwd"); rec.Code == http.StatusOK {
+		t.Errorf("traversal not blocked: %d", rec.Code)
+	}
+	if rec := get("/tiles/18/x/9.png"); rec.Code != http.StatusNotFound {
+		t.Errorf("non-numeric not blocked: %d", rec.Code)
+	}
+	if rec := get("/vendor/leaflet.js"); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Header().Get("Content-Type"), "javascript") {
+		t.Errorf("vendor js: %d %s", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if rec := get("/vendor/leaflet.css"); rec.Code != http.StatusOK {
+		t.Errorf("vendor css: %d", rec.Code)
+	}
+	if rec := get("/vendor/../x"); rec.Code == http.StatusOK {
+		t.Error("vendor traversal allowed")
+	}
+	rec = get("/api/state")
+	var snap Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.TilesURL != "/tiles/{z}/{x}/{y}.png" {
+		t.Errorf("tiles_url: %q", snap.TilesURL)
 	}
 }

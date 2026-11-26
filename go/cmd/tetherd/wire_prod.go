@@ -104,7 +104,8 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		if sttHealth == "" {
 			sttHealth = cfg.Voice.STTURL
 		}
-		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth, BridgeError: bridgeErr}
+		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth,
+			BridgeError: bridgeErr, TilesDir: cfg.Web.TilesDir}
 		for _, n := range cfg.Web.Nodes {
 			kind := n.Kind
 			if kind == "" {

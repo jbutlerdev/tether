@@ -39,6 +39,11 @@ type WebConfig struct {
 	// are declared here until position packets exist in the wire
 	// protocol; the map overlays live link/transcript state on top.
 	Nodes []MapNode `toml:"node"`
+	// TilesDir points at an on-disk OSM tile cache (z/x/y.png) for
+	// offline map rendering (served at /tiles/). Empty = public
+	// tile CDN. See webui.Config.TilesDir for why tiles live on
+	// disk and never in git.
+	TilesDir string `toml:"tiles_dir"`
 }
 
 // MapNode is one marker on the console map view.

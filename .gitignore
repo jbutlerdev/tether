@@ -43,3 +43,6 @@ go/tools/tether-e2e/tether-e2e
 go/tools/tether-voice-test/tether-voice-test
 go/tools/tether-matrix-test/tether-matrix-test
 firmware/bridge-mesh/out/
+
+# on-disk OSM tile cache (served via [web] tiles_dir; never in git)
+go/internal/webui/tiles/

@@ -18,6 +18,9 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +28,12 @@ import (
 
 //go:embed index.html
 var staticFS embed.FS
+
+// Vendored Leaflet (1.9.4, BSD-3): the console must render the map
+// with no CDN and no internet — the lab LAN is the only guarantee.
+//
+//go:embed vendor/leaflet.css vendor/leaflet.js
+var vendorFS embed.FS
 
 // sttProbeInterval bounds how often the server probes the voice
 // service's /health endpoint.
@@ -52,6 +61,14 @@ type Config struct {
 	// tab); see Node. Copied into the bus at construction so the
 	// /api/state snapshot carries them.
 	Nodes []Node
+
+	// TilesDir is an on-disk OSM tile cache (z/x/y.png layout) served
+	// at /tiles/ for fully-offline map rendering. The tiles are
+	// deliberately NOT embedded in the binary or committed: the
+	// gitops daemon clones this repo on every node, and a multi-MB
+	// PNG tree in git history is unacceptable. Empty = the UI falls
+	// back to the public OSM tile CDN (needs internet).
+	TilesDir string
 
 	// Logger is the structured logger. Defaults to slog.Default().
 	Logger *slog.Logger
@@ -125,8 +142,57 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", s.handleState)
+	mux.HandleFunc("GET /vendor/", s.handleVendor)
+	if s.cfg.TilesDir != "" {
+		mux.HandleFunc("GET /tiles/", s.handleTile)
+	}
 	mux.HandleFunc("GET /", s.handleIndex)
 	return mux
+}
+
+// handleVendor serves the embedded Leaflet css/js (offline console).
+func (s *Server) handleVendor(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/vendor/")
+	if name != "leaflet.css" && name != "leaflet.js" {
+		http.NotFound(w, r)
+		return
+	}
+	b, err := vendorFS.ReadFile("vendor/" + name)
+	if err != nil {
+		http.Error(w, "vendor missing", http.StatusInternalServerError)
+		return
+	}
+	if name == "leaflet.css" {
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(b)
+}
+
+// tilePathRE hard-whitelists z/x/y.png — the tile dir is operator
+// config, but we still refuse anything that isn't a plain tile path
+// (no .., no hidden files) before touching the filesystem.
+var tilePathRE = regexp.MustCompile(`^/tiles/([0-9]{1,2})/([0-9]{1,9})/([0-9]{1,9})\.png$`)
+
+// handleTile serves one OSM tile from the on-disk cache.
+func (s *Server) handleTile(w http.ResponseWriter, r *http.Request) {
+	m := tilePathRE.FindStringSubmatch(r.URL.Path)
+	if m == nil {
+		http.NotFound(w, r)
+		return
+	}
+	f := filepath.Join(s.cfg.TilesDir, m[1], m[2], m[3]+".png")
+	b, err := os.ReadFile(f)
+	if err != nil {
+		// Missing tile: transparent grey square, map stays usable.
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=604800")
+	_, _ = w.Write(b)
 }
 
 // handleState serves the JSON snapshot: bus state + started_at + a
@@ -135,6 +201,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	snap := s.bus.Snapshot()
 	snap.StartedAt = s.startedAt
 	snap.STT = s.sttState(r.Context())
+	if s.cfg.TilesDir != "" {
+		snap.TilesURL = "/tiles/{z}/{x}/{y}.png"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(snap); err != nil {

@@ -94,12 +94,16 @@ type Node struct {
 
 // Snapshot is the full JSON payload served by GET /api/state.
 type Snapshot struct {
-	Now         time.Time         `json:"now"`
-	StartedAt   time.Time         `json:"started_at"`
-	Bridge      BridgeState       `json:"bridge"`
-	M5          M5State           `json:"m5"`
-	STT         STTState          `json:"stt"`
-	Nodes       []Node            `json:"nodes"`
+	Now       time.Time   `json:"now"`
+	StartedAt time.Time   `json:"started_at"`
+	Bridge    BridgeState `json:"bridge"`
+	M5        M5State     `json:"m5"`
+	STT       STTState    `json:"stt"`
+	Nodes     []Node      `json:"nodes"`
+	// TilesURL is the Leaflet tile template the map should use:
+	// "/tiles/{z}/{x}/{y}.png" when an on-disk OSM cache is
+	// configured, else the public CDN (requires internet).
+	TilesURL    string            `json:"tiles_url,omitempty"`
 	Traffic     []TrafficEntry    `json:"traffic"`
 	Transcripts []TranscriptEntry `json:"transcripts"`
 }
