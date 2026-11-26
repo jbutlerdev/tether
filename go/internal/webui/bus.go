@@ -47,8 +47,8 @@ type TranscriptEntry struct {
 // BridgeState is the connection state of the base-station radio
 // (the RAK4631 bridge behind USB-serial).
 type BridgeState struct {
-	Connected     bool      `json:"connected"`
-	Port          string    `json:"port"`
+	Connected bool   `json:"connected"`
+	Port      string `json:"port"`
 	// Error carries why the bridge is offline (e.g. the serial
 	// port failed to open at daemon start). Empty while healthy.
 	// Sticky: once faulted, synthetic activity never re-asserts
@@ -80,6 +80,18 @@ type STTState struct {
 	CheckedAt time.Time `json:"checked_at,omitzero"`
 }
 
+// Node is a declared map participant (base station or handheld) for
+// the console's map view. Positions are declared in tetherd config
+// ([[map.node]]) until position packets exist in the wire protocol;
+// the live overlay (online/offline, last transcript) rides the same
+// bus signals the console cards use.
+type Node struct {
+	Name string  `json:"name"`
+	Kind string  `json:"kind"` // "base" | "handheld"
+	Lat  float64 `json:"lat"`
+	Lon  float64 `json:"lon"`
+}
+
 // Snapshot is the full JSON payload served by GET /api/state.
 type Snapshot struct {
 	Now         time.Time         `json:"now"`
@@ -87,6 +99,7 @@ type Snapshot struct {
 	Bridge      BridgeState       `json:"bridge"`
 	M5          M5State           `json:"m5"`
 	STT         STTState          `json:"stt"`
+	Nodes       []Node            `json:"nodes"`
 	Traffic     []TrafficEntry    `json:"traffic"`
 	Transcripts []TranscriptEntry `json:"transcripts"`
 }
@@ -100,6 +113,7 @@ type Bus struct {
 	mu          sync.Mutex
 	bridge      BridgeState
 	bridgeFault bool // sticky: port open/init failed at startup
+	nodes       []Node
 	m5          M5State
 	traffic     []TrafficEntry
 	transcripts []TranscriptEntry
@@ -143,6 +157,15 @@ func (b *Bus) SetBridgeError(port, msg string) {
 	b.bridge.Port = port
 	b.bridge.Connected = false
 	b.bridge.Error = msg
+}
+
+// SetNodes replaces the declared map-node list (see Node). Called
+// once at startup from config; the console renders one marker per
+// node and decorates it with live bus state.
+func (b *Bus) SetNodes(nodes []Node) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nodes = append([]Node(nil), nodes...)
 }
 
 // RecordBridgeSend records one outbound frame handed to the bridge.
@@ -216,6 +239,7 @@ func (b *Bus) Snapshot() Snapshot {
 		Bridge: b.bridge,
 		M5:     b.m5,
 	}
+	snap.Nodes = append([]Node(nil), b.nodes...)
 	snap.Traffic = append([]TrafficEntry(nil), b.traffic...)
 	snap.Transcripts = append([]TranscriptEntry(nil), b.transcripts...)
 	return snap

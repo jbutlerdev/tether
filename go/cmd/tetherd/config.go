@@ -35,6 +35,18 @@ type WebConfig struct {
 	// STTHealthURL is probed at <url>/health for the console's STT
 	// card. Empty falls back to [voice] stt_url.
 	STTHealthURL string `toml:"stt_health_url"`
+	// Nodes position the fleet on the console's map tab. Positions
+	// are declared here until position packets exist in the wire
+	// protocol; the map overlays live link/transcript state on top.
+	Nodes []MapNode `toml:"node"`
+}
+
+// MapNode is one marker on the console map view.
+type MapNode struct {
+	Name string  `toml:"name"`
+	Kind string  `toml:"kind"` // "base" (default) | "handheld"
+	Lat  float64 `toml:"lat"`
+	Lon  float64 `toml:"lon"`
 }
 
 // SerialConfig is the USB-serial port to the RAK4631 bridge.

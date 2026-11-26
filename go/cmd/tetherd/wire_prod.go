@@ -105,6 +105,15 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 			sttHealth = cfg.Voice.STTURL
 		}
 		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth, BridgeError: bridgeErr}
+		for _, n := range cfg.Web.Nodes {
+			kind := n.Kind
+			if kind == "" {
+				kind = "base"
+			}
+			webCfg.Nodes = append(webCfg.Nodes, webui.Node{
+				Name: n.Name, Kind: kind, Lat: n.Lat, Lon: n.Lon,
+			})
+		}
 	}
 
 	dc := DaemonConfig{

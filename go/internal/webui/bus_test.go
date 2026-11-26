@@ -127,3 +127,22 @@ func TestBusBridgeErrorIsSticky(t *testing.T) {
 		t.Errorf("port lost: %q", st.Bridge.Port)
 	}
 }
+
+func TestBusSetNodesRoundTrip(t *testing.T) {
+	b := NewBus(4, 4)
+	b.SetNodes([]Node{{Name: "RAK bridge", Kind: "base", Lat: 41.87, Lon: -87.64}})
+	b.SetNodes([]Node{{Name: "LilyGo", Kind: "handheld", Lat: 1, Lon: 2},
+		{Name: "base", Kind: "base", Lat: 3, Lon: 4}})
+	st := b.Snapshot()
+	if len(st.Nodes) != 2 {
+		t.Fatalf("nodes = %d, want 2 (replace semantics)", len(st.Nodes))
+	}
+	if st.Nodes[0].Name != "LilyGo" || st.Nodes[0].Kind != "handheld" {
+		t.Errorf("node0 = %+v", st.Nodes[0])
+	}
+	// Snapshot must be a copy: mutating it must not corrupt the bus.
+	st.Nodes[0].Lat = 999
+	if b.Snapshot().Nodes[0].Lat == 999 {
+		t.Error("Snapshot leaked the internal nodes slice")
+	}
+}

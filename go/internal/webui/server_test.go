@@ -194,3 +194,27 @@ func TestServer_StartStop(t *testing.T) {
 		t.Fatal("shutdown did not return")
 	}
 }
+
+// The map tab reads declared nodes from /api/state; NewServer must
+// seed the bus from Config.Nodes.
+func TestServer_NodesInState(t *testing.T) {
+	bus := NewBus(4, 4)
+	srv, err := NewServer(Config{
+		Addr: "127.0.0.1:0",
+		Nodes: []Node{{Name: "RAK bridge", Kind: "base", Lat: 41.87, Lon: -87.64},
+			{Name: "LilyGo", Kind: "handheld", Lat: 41.88, Lon: -87.63}},
+	}, bus)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	var snap Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(snap.Nodes) != 2 || snap.Nodes[0].Name != "RAK bridge" ||
+		snap.Nodes[1].Kind != "handheld" {
+		t.Errorf("nodes: %+v", snap.Nodes)
+	}
+}

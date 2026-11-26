@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tether — base station</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
   :root {
     --bg:#0b0e13; --panel:#131822; --panel2:#0f141d; --line:#1f2735;
@@ -13,10 +14,16 @@
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg);
          font:14px/1.45 system-ui,sans-serif; }
-  header { padding:14px 20px; border-bottom:1px solid var(--line);
-           display:flex; align-items:baseline; gap:12px; }
+  header { padding:14px 20px 0; border-bottom:1px solid var(--line); }
+  .headrow { display:flex; align-items:baseline; gap:12px; }
   header h1 { font-size:16px; margin:0; letter-spacing:.06em; }
   header .sub { color:var(--dim); font-size:12px; }
+  nav { display:flex; gap:4px; margin-top:10px; }
+  nav button { background:none; border:none; border-bottom:2px solid transparent;
+               color:var(--dim); font:600 12px/1 system-ui,sans-serif;
+               text-transform:uppercase; letter-spacing:.12em;
+               padding:8px 14px 10px; cursor:pointer; }
+  nav button.on { color:var(--fg); border-bottom-color:var(--accent); }
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr));
            gap:12px; padding:16px 20px; }
   .card { background:var(--panel); border:1px solid var(--line);
@@ -45,15 +52,36 @@
   td.bad { color:var(--err); }
   .txt { font-family:inherit; font-size:14.5px; color:var(--fg); }
   .empty { color:var(--dim); font-style:italic; padding:8px 0; }
+  /* ── map view ─────────────────────────────────────────────── */
+  #view-map { display:flex; flex-direction:column; height:calc(100vh - 95px); }
+  #map { flex:1; background:var(--panel2); }
+  #map .leaflet-container { background:var(--panel2); }
+  .mapbar { display:flex; gap:14px; align-items:center; padding:8px 20px;
+            border-bottom:1px solid var(--line); font-size:12px;
+            color:var(--dim); }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip {
+    background:var(--panel); color:var(--fg);
+    border:1px solid var(--line); }
+  .leaflet-popup-content { font:12.5px/1.5 var(--mono); margin:10px 12px; }
+  .leaflet-popup-content .pname { font:600 13px system-ui,sans-serif;
+    color:var(--fg); margin-bottom:4px; }
+  .mapnote { padding:10px 20px; font-size:12.5px; color:var(--dim); }
 </style>
 </head>
 <body>
 <header>
-  <h1>TETHER</h1>
-  <span class="sub">base station console</span>
-  <span class="sub" id="clock"></span>
+  <div class="headrow">
+    <h1>TETHER</h1>
+    <span class="sub">base station console</span>
+    <span class="sub" id="clock"></span>
+  </div>
+  <nav>
+    <button id="tab-console" class="on" onclick="showView('console')">Console</button>
+    <button id="tab-map" onclick="showView('map')">Map</button>
+  </nav>
 </header>
 
+<main id="view-console">
 <div class="cards">
   <div class="card">
     <h2>RAK4631 bridge</h2>
@@ -61,55 +89,184 @@
     <div class="kv" id="bridge-kv"></div>
   </div>
   <div class="card">
-    <h2>T3-S3 handheld</h2>
+    <h2>LilyGo M5 handheld</h2>
     <span class="pill err" id="m5-pill">…</span>
     <div class="kv" id="m5-kv"></div>
   </div>
   <div class="card">
-    <h2>Lab STT (Parakeet)</h2>
-    <span class="pill err" id="stt-pill">…</span>
+    <h2>STT (Parakeet)</h2>
+    <span class="pill warn" id="stt-pill">…</span>
     <div class="kv" id="stt-kv"></div>
   </div>
 </div>
 
 <section>
-  <h2>Transcripts</h2>
-  <div id="transcripts"></div>
-</section>
-
-<section>
-  <h2>Traffic (LoRa envelopes)</h2>
+  <h2>Radio traffic</h2>
   <table>
-    <thead><tr><th>time</th><th>dir</th><th>type</th><th>kind</th>
-      <th>msg</th><th>seq</th><th>B</th><th>ok</th></tr></thead>
-    <tbody id="traffic"></tbody>
+    <thead><tr><th>time</th><th>dir</th><th>type</th><th>conv</th><th>seq</th><th>bytes</th><th>note</th></tr></thead>
+    <tbody id="traffic"><tr><td colspan="7" class="empty">no traffic yet</td></tr></tbody>
   </table>
 </section>
 
+<section>
+  <h2>Transcripts</h2>
+  <table>
+    <thead><tr><th>time</th><th>text</th><th>ms</th></tr></thead>
+    <tbody id="transcripts"><tr><td colspan="3" class="empty">no transcripts yet</td></tr></tbody>
+  </table>
+</section>
+</main>
+
+<main id="view-map" hidden>
+  <div class="mapbar">
+    <span>fleet map</span>
+    <span id="map-status"></span>
+  </div>
+  <div id="map"></div>
+  <div class="mapnote" id="map-note" hidden>
+    no nodes declared — add <code>[[web.node]]</code> entries to the
+    tetherd config to place the fleet on the map
+  </div>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const M5_ONLINE_S = 300;      // heard within 5 min = online
-const BRIDGE_STALE_S = 60;    // no bridge frame in 60 s = stale
-const fmt = t => t ? new Date(t).toLocaleTimeString() : '—';
-const ago = t => t ? Math.round((Date.now() - new Date(t)) / 1000) + 's ago' : 'never';
-function pill(el, cls, text) { el.className = 'pill ' + cls; el.textContent = text; }
+const POLL_MS = 2000;
+const M5_ONLINE_S = 120;     // handheld heard in last 2 min = online
+const BRIDGE_STALE_S = 60;   // no bridge frame in 60 s = stale
+
+const $ = (id) => document.getElementById(id);
+function pill(el, cls, txt) { el.className = 'pill ' + cls; el.textContent = txt; }
 function kv(el, rows) {
   el.innerHTML = rows.map(([k, v]) =>
-    `<span class="k">${k}</span><span class="v">${v}</span>`).join('');
+    `<span class="k">${k}</span><span class="v">${v ?? '—'}</span>`).join('');
 }
+function ago(iso) {
+  if (!iso) return '—';
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  return s < 60 ? s.toFixed(0) + 's ago' : (s < 3600 ? (s / 60).toFixed(1) + 'm ago'
+                                                      : (s / 3600).toFixed(1) + 'h ago');
+}
+function esc(x) { return String(x ?? '').replace(/[&<>"]/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+let view = (location.hash === '#/map') ? 'map' : 'console';
+let map = null, markerLayer = null, lastNodesJson = '', lastTranscriptKey = '';
+
+function showView(v) {
+  view = v;
+  location.hash = v === 'map' ? '#/map' : '#/console';
+  $('tab-console').classList.toggle('on', v === 'console');
+  $('tab-map').classList.toggle('on', v === 'map');
+  $('view-console').hidden = v !== 'console';
+  $('view-map').hidden = v !== 'map';
+  if (v === 'map') ensureMap();
+}
+
+function ensureMap() {
+  if (map || typeof L === 'undefined') return;
+  map = L.map('map', { zoomControl: true, attributionControl: true })
+         .setView([0, 0], 2);
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    attribution: '&copy; OpenStreetMap &copy; CARTO',
+    subdomains: 'abcd', maxZoom: 19,
+  }).addTo(map);
+  markerLayer = L.layerGroup().addTo(map);
+  if (window._lastState) renderMap(window._lastState);
+  // Leaflet needs a size recheck after the panel becomes visible.
+  setTimeout(() => map.invalidateSize(), 60);
+}
+
+function nodeStatus(s, n) {
+  if (n.kind === 'base') {
+    const b = s.bridge;
+    if (b.error) return ['err', 'port error'];
+    if (!b.connected) return ['err', 'down'];
+    const stale = b.last_frame_at &&
+      (Date.now() - new Date(b.last_frame_at)) / 1000 > BRIDGE_STALE_S;
+    return stale ? ['warn', 'idle'] : ['ok', 'online'];
+  }
+  // handheld: online if the daemon heard any envelope from it lately
+  const m = s.m5;
+  const live = m.last_heard_at &&
+    (Date.now() - new Date(m.last_heard_at)) / 1000 < M5_ONLINE_S;
+  return live ? ['ok', 'online'] : ['warn', 'no link'];
+}
+const COLORS = { ok: '#3fb96f', warn: '#d9a03f', err: '#e05d5d' };
+
+function renderMap(s) {
+  if (!map) return;
+  const nodes = s.nodes || [];
+  $('map-note').hidden = nodes.length > 0;
+  $('map-status').textContent = nodes.length
+    ? nodes.length + ' node' + (nodes.length > 1 ? 's' : '') : '';
+  const json = JSON.stringify(nodes);
+  if (json !== lastNodesJson) {          // (re)build markers on config change
+    lastNodesJson = json;
+    markerLayer.clearLayers();
+    const pts = [];
+    for (const n of nodes) {
+      if (!isFinite(n.lat) || !isFinite(n.lon)) continue;
+      pts.push([n.lat, n.lon]);
+      const mk = L.circleMarker([n.lat, n.lon], {
+        radius: 9, weight: 2, fillOpacity: 0.55, color: COLORS.warn,
+      });
+      mk._node = n;
+      mk.bindPopup('');                   // content refreshed each poll
+      markerLayer.addLayer(mk);
+    }
+    if (pts.length === 1) map.setView(pts[0], 15);
+    else if (pts.length > 1) map.fitBounds(pts, { padding: [50, 50], maxZoom: 16 });
+  }
+  // live overlay: recolour + popup content from current state
+  const latest = (s.transcripts || []).at(-1);
+  markerLayer.eachLayer((mk) => {
+    const n = mk._node;
+    const [st, label] = nodeStatus(s, n);
+    mk.setStyle({ color: COLORS[st], fillColor: COLORS[st] });
+    const b = s.bridge, m = s.m5;
+    let html = `<div class="pname">${esc(n.name)} · ${esc(n.kind)}</div>` +
+               `status: <b>${label}</b>`;
+    if (n.kind === 'base') {
+      html += `<br>port: ${esc(b.port || '—')}` +
+              `<br>tx/rx: ${b.frames_sent}/${b.frames_recv}` +
+              `<br>last frame: ${ago(b.last_frame_at)}`;
+      if (b.error) html += `<br><span style="color:${COLORS.err}">${esc(b.error)}</span>`;
+    } else {
+      html += `<br>last heard: ${ago(m.last_heard_at)}` +
+              `<br>envelopes: ${m.envelopes_recv}`;
+      if (latest && latest.text) {
+        html += `<br><span style="color:${COLORS.ok}">“${esc(latest.text)}”</span>`;
+      }
+    }
+    mk.setPopupContent(html);
+  });
+  // A fresh transcript pops the handheld's marker so the operator sees it.
+  const key = latest ? String(latest.time) + '|' + String(latest.text) : '';
+  if (key && key !== lastTranscriptKey && view === 'map') {
+    for (const mk of markerLayer.getLayers())
+      if (mk._node && mk._node.kind !== 'base') { mk.openPopup(); break; }
+  }
+  lastTranscriptKey = key;
+}
+
 async function tick() {
   let s;
   try {
     s = await (await fetch('/api/state', {cache:'no-store'})).json();
-  } catch (e) { pill(document.getElementById('bridge-pill'), 'err', 'console offline'); return; }
-  document.getElementById('clock').textContent = new Date(s.now).toLocaleTimeString();
+  } catch (e) {
+    pill($('bridge-pill'), 'err', 'console offline'); return;
+  }
+  window._lastState = s;
+  $('clock').textContent = new Date(s.now).toLocaleTimeString();
 
   const b = s.bridge;
   const stale = b.connected && b.last_frame_at &&
                 (Date.now() - new Date(b.last_frame_at)) / 1000 > BRIDGE_STALE_S;
-  pill(document.getElementById('bridge-pill'),
+  pill($('bridge-pill'),
        b.error ? 'err' : !b.connected ? 'err' : stale ? 'warn' : 'ok',
        b.error ? 'port error' : !b.connected ? 'down' : stale ? 'idle' : 'online');
-  kv(document.getElementById('bridge-kv'), [
+  kv($('bridge-kv'), [
     ['port', b.port || '—'], ['tx / rx', b.frames_sent + ' / ' + b.frames_recv],
     ['errors', b.send_errors + ' / ' + b.receive_errors],
     ['last frame', ago(b.last_frame_at)],
@@ -119,37 +276,35 @@ async function tick() {
   const m = s.m5;
   const mOnline = m.last_heard_at &&
     (Date.now() - new Date(m.last_heard_at)) / 1000 < M5_ONLINE_S;
-  pill(document.getElementById('m5-pill'), mOnline ? 'ok' : 'err',
-       mOnline ? 'online' : 'no link');
-  kv(document.getElementById('m5-kv'), [
+  pill($('m5-pill'), mOnline ? 'ok' : 'err', mOnline ? 'online' : 'no link');
+  kv($('m5-kv'), [
     ['last heard', ago(m.last_heard_at)], ['envelopes', m.envelopes_recv],
     ['last type', m.last_msg_type || '—']]);
 
   const st = s.stt;
-  pill(document.getElementById('stt-pill'), st.checked_at && st.healthy ? 'ok' :
-       (!st.url ? 'warn' : 'err'),
-       !st.url ? 'n/a' : st.healthy ? 'healthy' : 'unreachable');
-  kv(document.getElementById('stt-kv'), [['url', st.url || '—'], ['detail', st.detail || '—']]);
+  pill($('stt-pill'), st.healthy ? 'ok' : 'err', st.healthy ? 'healthy' : 'down');
+  kv($('stt-kv'), [['url', st.url || '—'], ['detail', st.detail || '—'],
+                   ['checked', ago(st.checked_at)]]);
 
-  const tt = document.getElementById('transcripts');
-  if (!s.transcripts || !s.transcripts.length) {
-    tt.innerHTML = '<div class="empty">no transcriptions yet — key the PTT on the handheld</div>';
-  } else {
-    tt.innerHTML = '<table><thead><tr><th>time</th><th>text</th><th>ms</th></tr></thead><tbody>' +
-      s.transcripts.slice().reverse().map(t =>
-        `<tr><td>${fmt(t.time)}</td><td class="txt">${t.err ? '<span class="bad">' + t.err + '</span>' : escape(t.text)}</td><td>${t.duration_ms}</td></tr>`
-      ).join('') + '</tbody></table>';
-  }
+  const tr = s.traffic || [];
+  $('traffic').innerHTML = tr.length ? tr.slice(-40).reverse().map(t =>
+    `<tr class="${esc(t.dir)}"><td>${new Date(t.time).toLocaleTimeString()}</td>` +
+    `<td class="dir">${esc(t.dir)}</td><td>${esc(t.msg_type)}</td>` +
+    `<td>${esc(t.conv || '')}</td><td>${t.seq}/${t.total_seqs}</td>` +
+    `<td>${t.bytes}</td><td class="${t.ok ? '' : 'bad'}">${esc(t.ok ? (t.audio_kind || '') : (t.err || 'error'))}</td></tr>`).join('')
+    : '<tr><td colspan="7" class="empty">no traffic yet</td></tr>';
 
-  const tr = document.getElementById('traffic');
-  tr.innerHTML = (s.traffic || []).slice().reverse().slice(0, 120).map(e =>
-    `<tr class="${e.dir}"><td>${fmt(e.time)}</td><td class="dir">${e.dir}</td>` +
-    `<td>${e.msg_type || '—'}</td><td>${e.audio_kind || ''}</td>` +
-    `<td>${e.message_id}</td><td>${e.seq}/${e.total_seqs}</td><td>${e.bytes}</td>` +
-    `<td class="${e.ok ? '' : 'bad'}">${e.ok ? '✓' : e.err}</td></tr>`).join('');
+  const ts = s.transcripts || [];
+  $('transcripts').innerHTML = ts.length ? ts.slice(-20).reverse().map(t =>
+    `<tr><td>${new Date(t.time).toLocaleTimeString()}</td>` +
+    `<td class="txt">${t.err ? '<span class="bad">' + esc(t.err) + '</span>' : esc(t.text)}</td>` +
+    `<td>${t.duration_ms}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="empty">no transcripts yet</td></tr>';
+
+  renderMap(s);
 }
-function escape(x) { const d = document.createElement('div'); d.textContent = x || ''; return d.innerHTML; }
-tick(); setInterval(tick, 2000);
+showView(view);
+tick(); setInterval(tick, POLL_MS);
 </script>
 </body>
 </html>

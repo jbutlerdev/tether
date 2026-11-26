@@ -48,6 +48,11 @@ type Config struct {
 	// fallback-driven "connected".
 	BridgeError string
 
+	// Nodes are the declared map-view participants (console map
+	// tab); see Node. Copied into the bus at construction so the
+	// /api/state snapshot carries them.
+	Nodes []Node
+
 	// Logger is the structured logger. Defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -81,6 +86,9 @@ func NewServer(cfg Config, bus *Bus) (*Server, error) {
 	}
 	if cfg.BridgeError != "" {
 		bus.SetBridgeError("", cfg.BridgeError)
+	}
+	if len(cfg.Nodes) > 0 {
+		bus.SetNodes(cfg.Nodes)
 	}
 	return &Server{cfg: cfg, bus: bus, logger: logger, startedAt: time.Now()}, nil
 }
