@@ -65,7 +65,11 @@ inline constexpr int kI2sAmpPort = 1; // I2S_NUM_1 (amp)
 // picks the init path on this flag. For a V1.0 board change this
 // to kI2sStd and use the kPinI2s* pins (BCLK=47, WS=15, DIN=48).
 enum class MicInterface : uint8_t { kI2sStd, kPdm };
-inline constexpr MicInterface kMicInterface = MicInterface::kPdm;
+// MVS board (confirmed on hardware 2026-11-26): the mic is the
+// MSM261 digital I2S mic (LilyGO pin_config.h: MSM261_BCLK=47,
+// MSM261_WS=15, MSM261_DATA=48, MSM261_EN=35) — standard I2S, not
+// PDM. Flip back to kPdm only for a genuine V1.1 MVSR backplate.
+inline constexpr MicInterface kMicInterface = MicInterface::kI2sStd;
 
 // ── SPI hosts ────────────────────────────────────────────────────────
 //
@@ -119,7 +123,7 @@ constexpr gpio_num_t kPinEpdMosi = GPIO_NUM_NC;
 // set kMicInterface = kI2sStd and wire kPinI2sBclk=47, kPinI2sWs=15,
 // kPinI2sDin=48 (matching the MSM261_BCLK/WS/DATA in pin_config.h).
 constexpr gpio_num_t kPinI2sWs = GPIO_NUM_15;   // PDM CLK (V1.1) / WS
-constexpr gpio_num_t kPinI2sBclk = GPIO_NUM_NC; // PDM mic: unused
+constexpr gpio_num_t kPinI2sBclk = GPIO_NUM_47; // MSM261_BCLK (I2S std)
 constexpr gpio_num_t kPinI2sDin = GPIO_NUM_48;  // PDM DATA (V1.1) / DIN
 constexpr gpio_num_t kPinI2sDout = GPIO_NUM_NC; // mic bus: no DOUT
 constexpr gpio_num_t kPinMicEn = GPIO_NUM_35;   // mic enable (both revs)

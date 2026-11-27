@@ -188,6 +188,7 @@ bool LoraRadio::SetChannel(uint8_t ch) {
 }
 
 bool LoraRadio::StartCAD() {
+  static uint32_t ctr_0=0; if((++ctr_0 % 200)==1) ESP_LOGI("RADIOOP","CAD call#%u", (unsigned)ctr_0);
   Bus().Lock(portMAX_DELAY);
   backend_->WaitWhileBusy();
   bool clear = backend_->StartCAD();
@@ -196,6 +197,7 @@ bool LoraRadio::StartCAD() {
 }
 
 void LoraRadio::Transmit(std::span<const uint8_t> packet) {
+  static uint32_t ctr_1=0; if((++ctr_1 % 200)==1) ESP_LOGI("RADIOOP","TX call#%u", (unsigned)ctr_1);
   Bus().Lock(portMAX_DELAY);
   backend_->WaitWhileBusy();
   backend_->Send(packet);
@@ -204,6 +206,7 @@ void LoraRadio::Transmit(std::span<const uint8_t> packet) {
 
 std::optional<std::vector<uint8_t>>
 LoraRadio::ReceiveBlocking(uint32_t timeout_ms) {
+  static uint32_t ctr_2=0; if((++ctr_2 % 200)==1) ESP_LOGI("RADIOOP","RX call#%u", (unsigned)ctr_2);
   Bus().Lock(portMAX_DELAY);
   backend_->WaitWhileBusy();
   auto out = backend_->Receive(timeout_ms);

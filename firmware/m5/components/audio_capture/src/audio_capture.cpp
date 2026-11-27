@@ -59,6 +59,12 @@ size_t AudioCapture::RunOnce() {
 #else
   I2SMic mic;
   size_t n = mic.ReadSamples(pcm_buf_, 160);
+  static uint32_t s_probe_ctr = 0;
+  if ((s_probe_ctr++ % 50) == 0) {
+    ESP_LOGI("tether.audcap", "PROBE run#%u read=%u enc_ok=%u dropped=%u",
+             (unsigned)s_probe_ctr, (unsigned)n, (unsigned)frames_encoded_,
+             (unsigned)frames_dropped_);
+  }
   if (n < 160) {
     // DMA underrun: pad with zeros and restart.
     std::memset(pcm_buf_ + n, 0, (160 - n) * sizeof(int16_t));

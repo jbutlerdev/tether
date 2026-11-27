@@ -14,6 +14,8 @@
 // is not compiled in the host build.
 
 #include "esp_log.h"
+#include <cstdio>
+#include <cstdint>
 #include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -60,8 +62,8 @@ constexpr UBaseType_t kPrioStorage = 15;
 constexpr UBaseType_t kPrioConvMgr = 16;
 constexpr UBaseType_t kPrioUi = 8;
 constexpr UBaseType_t kPrioWatchdog = 10;
-constexpr size_t kStackAudio = 4096;
-constexpr size_t kStackRadio = 8192;
+constexpr size_t kStackAudio = 12288; // opus CELT needs >>4KB (IDF counts BYTES)
+constexpr size_t kStackRadio = 12288;
 constexpr size_t kStackStorage = 4096;
 constexpr size_t kStackConvMgr = 4096;
 constexpr size_t kStackUi = 4096;
@@ -114,6 +116,7 @@ void OnPttStateChange(tether::m5::PttState old_s, tether::m5::PttState new_s) {
     g_recording_buffer.clear();
     g_is_recording = true;
     xSemaphoreGive(g_recording_mutex);
+    ESP_LOGI(kTag, "PTT: recording started");
     if (g_display) {
       g_display->Clear();
       g_display->DrawText(0, 0, "REC");
@@ -129,6 +132,26 @@ void OnPttStateChange(tether::m5::PttState old_s, tether::m5::PttState new_s) {
     payload.swap(g_recording_buffer);
     g_recording_buffer.clear();
     xSemaphoreGive(g_recording_mutex);
+    // Mic probe: interpret as PCM16 and report energy so a remote
+    // operator can verify the microphone without a physical press.
+    {
+      const size_t n16 = payload.size() / 2;
+      const int16_t *pcm = reinterpret_cast<const int16_t *>(payload.data());
+      uint64_t acc = 0;
+      int32_t peak = 0;
+      for (size_t i = 0; i < n16; ++i) {
+        const int32_t v = pcm[i];
+        acc += (uint64_t)(v * v);
+        const int32_t a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+      }
+      const uint32_t rms = n16 ? (uint32_t)__builtin_sqrt((double)(acc / (n16 ? n16 : 1))) : 0;
+      ESP_LOGI(kTag, "MIC PROBE: samples=%u rms=%u peak=%d (%s)",
+               (unsigned)n16, (unsigned)rms, (int)peak,
+               (peak > 500) ? "SIGNAL" : (peak > 60 ? "LOW" : "SILENT"));
+    }
+    ESP_LOGI(kTag, "PTT: released, %u bytes -> radio queue",
+             (unsigned)payload.size());
     if (g_radio_task && !payload.empty()) {
       g_radio_task->Enqueue(kDefaultConvID, std::move(payload));
     }
@@ -138,12 +161,14 @@ void OnPttStateChange(tether::m5::PttState old_s, tether::m5::PttState new_s) {
       g_display->Flush();
     }
   } else if (new_s == tether::m5::PttState::kAcked) {
+    ESP_LOGI(kTag, "PTT: acked");
     if (g_display) {
       g_display->Clear();
       g_display->DrawText(0, 0, "Sent OK");
       g_display->Flush();
     }
   } else if (new_s == tether::m5::PttState::kFailed) {
+    ESP_LOGW(kTag, "PTT: TX failed (bridge offline or NACK)");
     if (g_display) {
       g_display->Clear();
       g_display->DrawText(0, 0, "TX FAILED");
@@ -419,7 +444,27 @@ extern "C" void app_main(void) {
   ESP_LOGI(kTag, "tether ready");
 
   // 12. Main loop: keep the main task alive for ESP_LOG and display.
+  // Remote test hooks via console stdin (USB-Serial-JTAG CDC):
+  //   't' = synthetic PTT press + auto-release after 1.2 s
+  //   'p'/'r' = manual press / release injection
+  uint32_t inject_release_at = 0;
   for (;;) {
-    vTaskDelay(pdMS_TO_TICKS(100));
+    const int c = getchar();
+    if (c == 't' || c == 'p' || c == 'P') {
+      ESP_LOGI(kTag, "INJECT: PTT press%s", (c == 't') ? " (auto-release 1.2s)" : "");
+      g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kPress});
+      if (c == 't') inject_release_at = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) + 1200;
+    } else if (c == 'r' || c == 'R') {
+      ESP_LOGI(kTag, "INJECT: PTT release");
+      g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kRelease});
+      inject_release_at = 0;
+    }
+    if (inject_release_at &&
+        (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) >= inject_release_at) {
+      inject_release_at = 0;
+      ESP_LOGI(kTag, "INJECT: auto-release");
+      g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kRelease});
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
 }

@@ -28,6 +28,8 @@
 #include "freertos_shim.h"
 #else
 #include "esp_log.h"
+#include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #if __has_include("driver/i2s_pdm.h")
 #include "driver/i2s_pdm.h"
@@ -180,6 +182,20 @@ bool I2SMic::Init() {
       return false;
     }
   }
+  // Power the MEMS mic: the MSM261's enable line (MSM261_EN=35 on
+  // the T3-S3) must be driven HIGH or the output stays silent —
+  // the mic probe (2026-11-26) measured samples=0 with EN floating.
+  if (board::kPinMicEn != GPIO_NUM_NC) {
+    gpio_config_t en_cfg = {};
+    en_cfg.pin_bit_mask = 1ULL << static_cast<int>(board::kPinMicEn);
+    en_cfg.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&en_cfg);
+    gpio_set_level(board::kPinMicEn, 1);
+    esp_rom_delay_us(2000);  // let the mic supply settle before first read
+  }
+  ESP_LOGI(kTag, "mic init OK: iface=%s port=%d en=%d",
+           board::kMicInterface == board::MicInterface::kPdm ? "PDM" : "I2S-std",
+           (int)board::kI2sMicPort, (int)board::kPinMicEn);
   err = i2s_channel_enable(s_mic_rx_handle);
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "i2s_channel_enable(rx): %d", err);

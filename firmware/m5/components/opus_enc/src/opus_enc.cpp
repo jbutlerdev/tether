@@ -31,7 +31,6 @@ constexpr int kOpusMaxPacketBytes = 4000;
 
 OpusEncoder::OpusEncoder(int sample_rate, int bitrate, int complexity)
     : sample_rate_(sample_rate), bitrate_(bitrate), complexity_(complexity) {
-#ifdef TETHER_M5_HOST_TEST
   int err = OPUS_OK;
   ::OpusEncoder *e = opus_encoder_create(sample_rate_, 1 /* mono */,
                                          OPUS_APPLICATION_VOIP, &err);
@@ -45,35 +44,34 @@ OpusEncoder::OpusEncoder(int sample_rate, int bitrate, int complexity)
   opus_encoder_ctl(e, OPUS_SET_VBR_CONSTRAINT(0));
   opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(0));
   enc_ = e;
+  ESP_LOGI(kTag, "encoder created: sr=%d br=%d cx=%d frame=%d",
+           sample_rate_, bitrate_, complexity_, frame_size_);
   // 20 ms frame at 8 kHz = 160 samples.
   frame_size_ = sample_rate_ * 20 / 1000;
-#endif
 }
 
 OpusEncoder::~OpusEncoder() {
-#ifdef TETHER_M5_HOST_TEST
   if (enc_) {
     opus_encoder_destroy(static_cast<::OpusEncoder *>(enc_));
     enc_ = nullptr;
   }
-#endif
 }
 
 std::vector<uint8_t> OpusEncoder::EncodeFrame(const int16_t *pcm) {
   std::vector<uint8_t> out;
   if (!enc_ || !pcm)
     return out;
-#ifdef TETHER_M5_HOST_TEST
   out.resize(kOpusMaxPacketBytes);
   opus_int32 n = opus_encode(static_cast<::OpusEncoder *>(enc_), pcm,
                              frame_size_, out.data(), out.size());
+  static int s_logged = 0;
+  if (!s_logged) { ESP_LOGI(kTag, "first encode n=%d", (int)n); s_logged = 1; }
   if (n < 0) {
     ESP_LOGE(kTag, "opus_encode: %s", opus_strerror(n));
     out.clear();
     return out;
   }
   out.resize(n);
-#endif
   return out;
 }
 
