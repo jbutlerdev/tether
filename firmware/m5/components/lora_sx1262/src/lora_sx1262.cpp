@@ -90,10 +90,23 @@ public:
     int16_t err = module_->begin(
         /*freq=*/freq_mhz_, bw, sf, cr, preset.sync_word,
         /*power=*/preset.tx_power_dbm, /*preambleLength=*/16,
-        /*tcxoVoltage=*/1.6f, /*useRegulatorLDO=*/false);
+        /*tcxoVoltage=*/1.8f, /*useRegulatorLDO=*/false);
     if (err != RADIOLIB_ERR_NONE) {
       ESP_LOGE("tether.lora", "begin() failed: %d", err);
+      return;
     }
+    // Meshtastic's authoritative T3-S3 bring-up (variants/esp32s3/
+    // tlora_t3s3_v1/variant.h: SX126X_DIO2_AS_RF_SWITCH +
+    // SX126X_DIO3_TCXO_VOLTAGE 1.8): the board routes the antenna
+    // through DIO2 as the TX/RX switch. Without setDio2AsRfSwitch(true)
+    // the SX1262 transmits into its internal RX path — TX_DONE fires
+    // but nothing reaches the antenna (every over-the-air test fails
+    // with both sides healthy).
+    int16_t lim = module_->setCurrentLimit(0.14f);
+    int16_t sw = module_->setDio2AsRfSwitch(true);
+    int16_t rg = module_->setRxBoostedGainMode(true);
+    ESP_LOGI("tether.lora", "rf-config ocp=%d dio2_sw=%d rxgain=%d", (int)lim,
+             (int)sw, (int)rg);
   }
 
   void SetFrequency(uint64_t frequency_hz) override {
@@ -130,7 +143,19 @@ public:
       return std::nullopt; // normal: nothing arrived within the window
     }
     if (state != RADIOLIB_ERR_NONE) {
+      static int16_t s_last_err = 0; static uint32_t s_err_n = 0;
+      if (state != s_last_err) { s_last_err = state; s_err_n = 0; }
+      if ((++s_err_n % 20) == 1)
+        ESP_LOGW("tether.lora", "receive() err %d (x%u) - packets arriving but corrupt?",
+                 (int)state, (unsigned)s_err_n);
       return std::nullopt;
+    }
+    {
+      static uint32_t s_hits = 0;
+      ++s_hits;
+      ESP_LOGI("tether.lora", "AIR RX #%u len=%u rssi=%.1f bytes=%02x %02x %02x %02x",
+               (unsigned)s_hits, (unsigned)module_->getPacketLength(false),
+               (double)module_->getRSSI(), buf[0], buf[1], buf[2], buf[3]);
     }
     size_t n = module_->getPacketLength();
     if (n == 0 || n > sizeof(buf)) {
@@ -185,6 +210,12 @@ bool LoraRadio::SetChannel(uint8_t ch) {
   backend_->SetFrequency(channel->frequency_hz);
   Bus().Unlock();
   return true;
+}
+
+void LoraRadio::SetFrequencyHz(uint64_t frequency_hz) {
+  Bus().Lock(portMAX_DELAY);
+  backend_->SetFrequency(frequency_hz);
+  Bus().Unlock();
 }
 
 bool LoraRadio::StartCAD() {

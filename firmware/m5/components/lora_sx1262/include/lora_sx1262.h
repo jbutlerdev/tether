@@ -131,6 +131,9 @@ public:
   // Switch to channel `ch` (US915 uplink channels 0..63). Returns true on
   // success, false on out-of-range index.
   bool SetChannel(uint8_t ch);
+  // Arbitrary frequency (hz) — needed to shadow another stack's
+  // channel plan (e.g. Meshtastic US: 902.125 + ch*0.25 MHz).
+  void SetFrequencyHz(uint64_t frequency_hz);
 
   // Run Channel Activity Detection. Returns true if the channel is free.
   bool StartCAD();

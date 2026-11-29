@@ -82,6 +82,11 @@ public:
   // Drive the state machine from button events.
   void OnButton(ButtonEvent ev);
 
+  // Recovery hatch: force the machine back to kIdle regardless of
+  // where it is stuck (kQueued waits forever when the bridge is
+  // offline). Intended for test hooks and watchdog recovery.
+  void Reset() { Transition(PttState::kIdle); }
+
   // Drive from radio task signals.
   void OnRadioAccepted();
   void OnRadioAllAcked();

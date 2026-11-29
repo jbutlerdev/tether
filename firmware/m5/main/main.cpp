@@ -451,9 +451,38 @@ extern "C" void app_main(void) {
   for (;;) {
     const int c = getchar();
     if (c == 't' || c == 'p' || c == 'P') {
-      ESP_LOGI(kTag, "INJECT: PTT press%s", (c == 't') ? " (auto-release 1.2s)" : "");
+      ESP_LOGI(kTag, "INJECT: PTT press%s (state=%d)", (c == 't') ? " (auto-release 1.2s)" : "",
+               (int)g_ptt->State());
+      if (g_ptt->State() != tether::m5::PttState::kIdle) {
+        // kQueued/kTransmitting/terminal states ignore presses; a
+        // stuck radio session would wedge PTT forever. Recover first.
+        g_ptt->Reset();
+      }
       g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kPress});
       if (c == 't') inject_release_at = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) + 1200;
+    } else if (c == 'm' || c == 'M') {
+      // Shadow Meshtastic US LONG_FAST on the air: SF11 / BW250 /
+      // CR 4/5 / sync 0x2B @ 902.125 MHz (= freq_start + bw/2 + 0
+      // channels, channel_num pinned to 1 on the meshtastic side).
+      // Lets a stock meshtastic node be the RF ground-truth peer for
+      // the MVS without reflashing either side.
+      if (g_radio) {
+        tether::m5::Preset p;
+        p.spread_factor = tether::m5::SpreadFactor::kSF11;
+        p.bandwidth_hz = tether::m5::BandwidthHz::k250kHz;
+        p.coding_rate = tether::m5::CodingRate::k4_5;
+        p.tx_power_dbm = 20;
+        p.sync_word = 0x2B;
+        g_radio->Init(p);
+        g_radio->SetFrequencyHz(902125000ULL);
+        ESP_LOGI(kTag, "RADIOCFG: meshtastic LONG_FAST (SF11 BW250 CR45 sync2B 902.125)");
+      }
+    } else if (c == 'd' || c == 'D') {
+      if (g_radio) {
+        g_radio->Init(tether::m5::Preset::Default());
+        g_radio->SetChannel(0);
+        ESP_LOGI(kTag, "RADIOCFG: tether default (SF11 BW125 CR48 syncF3 902.3)");
+      }
     } else if (c == 'r' || c == 'R') {
       ESP_LOGI(kTag, "INJECT: PTT release");
       g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kRelease});

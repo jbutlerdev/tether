@@ -292,7 +292,12 @@ void RadioTask::PumpRx() {
   // Non-blocking read of one pending inbound packet. Runs in every
   // state: while waiting for a chunk ACK the half-duplex radio is in
   // RX between transmissions, so the base's ACK can land here.
-  if (auto raw = radio_.ReceiveBlocking(1); raw.has_value()) {
+  // Dwell most of the pump period (loop ticks every ~10 ms): a 1 ms
+  // window gave the SX1262 ~10% duty cycle on receive, so multi-second
+  // SF11 packets almost never landed. 8 ms keeps the state machine
+  // responsive (ACK timeouts are orders of magnitude slower) while
+  // listening ~80% of the time.
+  if (auto raw = radio_.ReceiveBlocking(8); raw.has_value()) {
     rx_queue_.push(std::move(*raw));
   }
 }
