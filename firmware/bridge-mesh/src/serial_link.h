@@ -107,6 +107,18 @@ private:
   std::shared_ptr<SerialPort> serial_;
   std::shared_ptr<LoRaRadio> radio_;
   FrameDecoder decoder_;
+
+  // Deferred radio reconfiguration. A kSetConfig/kSetChannel frame
+  // must NEVER run radio_->Init()/SetChannel() inline: SX1262 re-init
+  // can block inside RadioLib's busy-wait (observed on hardware
+  // 2026-11-25: loop() wedged there, stranding queued frames behind
+  // it until WDT0 fired). Park it here and apply at the top of the
+  // next Step(), before any frames are read.
+  bool pending_config_ = false;
+  Preset pending_preset_{};
+  bool pending_channel_ = false;
+  uint8_t pending_ch_ = 0;
+
   std::deque<bool> cad_results_;   // true = channel busy
   std::deque<bool> tx_done_queue_; // true = ack to send
   uint32_t rx_timeout_ms_ = 0;

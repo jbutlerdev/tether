@@ -2,6 +2,10 @@
 
 #include "serial_link.h"
 
+extern "C" volatile bool g_radio_ready;  // defined at bottom of file
+#include <cstring>
+#include <cstdio>
+
 #include <cstring>
 #include <vector>
 
@@ -19,7 +23,44 @@ void SerialLink::QueueCadResult(bool channel_busy) {
 
 void SerialLink::QueueTxDone() { tx_done_queue_.push_back(true); }
 
+#ifdef TETHER_WDTDBG
+namespace {
+void WireLog(SerialPort *sp, const char *msg) {
+  Frame f{};
+  f.type = FrameType::kLog;
+  f.payload.assign(msg, msg + strlen(msg));
+  std::vector<uint8_t> bytes = EncodeFrame(f);
+  sp->Write(tether::span<const uint8_t>(bytes.data(), bytes.size()));
+}
+} // namespace
+#endif
+
 void SerialLink::Step() {
+  // 0. Apply any parked radio reconfiguration first (see
+  //    pending_config_ in the header): doing this before draining
+  //    the serial port means a hang here never strands frames that
+  //    already arrived.
+  if (pending_config_) {
+    pending_config_ = false;
+#ifdef TETHER_WDTDBG
+    WireLog(serial_.get(), "p0 cfg>");
+#endif
+    radio_->Init(pending_preset_);
+#ifdef TETHER_WDTDBG
+    WireLog(serial_.get(), "<cfg ok");
+#endif
+  }
+  if (pending_channel_) {
+    pending_channel_ = false;
+#ifdef TETHER_WDTDBG
+    WireLog(serial_.get(), "p0 ch>");
+#endif
+    radio_->SetChannel(pending_ch_);
+#ifdef TETHER_WDTDBG
+    WireLog(serial_.get(), "<ch ok");
+#endif
+  }
+
   // 1. Drain the serial port into the FrameDecoder.
   uint8_t buf[kReadChunkSize];
   while (serial_->Available() > 0) {
@@ -27,11 +68,27 @@ void SerialLink::Step() {
     if (n == 0) {
       break;
     }
+#ifdef TETHER_WDTDBG
+    {
+      char m[40];
+      snprintf(m, sizeof m, "read %u (avail %u)", (unsigned)n,
+               (unsigned)serial_->Available());
+      WireLog(serial_.get(), m);
+    }
+#endif
     decoder_.Feed(tether::span<const uint8_t>(buf, n));
   }
 
   // 2. Pull any complete frames out of the decoder and handle them.
   while (auto frame = decoder_.Next()) {
+#ifdef TETHER_WDTDBG
+    {
+      char m[40];
+      snprintf(m, sizeof m, "frame 0x%02x len %u",
+               (unsigned)frame->type, (unsigned)frame->payload.size());
+      WireLog(serial_.get(), m);
+    }
+#endif
     HandleSerialFrame(*frame);
   }
 
@@ -39,7 +96,13 @@ void SerialLink::Step() {
   //    rx_timeout_ms_; in the test build MockRadioBackend respects
   //    the timeout and returns std::nullopt.
 #ifndef TETHER_SKIP_RADIO
+#ifdef TETHER_WDTDBG
+  WireLog(serial_.get(), "p3 rx>");
+#endif
   TryReceiveOnce();
+#ifdef TETHER_WDTDBG
+  WireLog(serial_.get(), "<rx ok");
+#endif
 #endif
 
   // 4. Drain pending CAD / TX results to the serial port.
@@ -55,7 +118,9 @@ bool SerialLink::HandleSerialFrame(const Frame &f) {
     if (f.payload.size() < 1) {
       return false;
     }
-    return radio_->SetChannel(f.payload[0]);
+    pending_ch_ = f.payload[0];
+    pending_channel_ = true;
+    return true;
   }
 
   case FrameType::kSetConfig: {
@@ -109,15 +174,25 @@ bool SerialLink::HandleSerialFrame(const Frame &f) {
     p.coding_rate = static_cast<CodingRate>(cr);
     p.tx_power_dbm = static_cast<int8_t>(f.payload[3]);
     p.sync_word = f.payload[4];
-    radio_->Init(p);
+    pending_preset_ = p;
+    pending_config_ = true;
     return true;
   }
 
   case FrameType::kAck: {
+      if (!g_radio_ready) {
+        return false;  // pre-init frames are dropped, not queued
+      }
     // Forward to the radio as a transmit. The payload is opaque
     // to the link; the radio's driver decides what to do with
     // it (typically: an ACK frame on the LoRa side).
     radio_->Transmit(f.payload);
+    // RadioLib's transmit() is synchronous on this backend, so a
+    // completed call means the packet is off the air: report it.
+    // (Without this the bridge never emits kTxDone — QueueTxDone
+    // was previously only wired up in unit tests — and the host
+    // has no TX visibility at all.)
+    QueueTxDone();
     return true;
   }
 
@@ -134,6 +209,14 @@ bool SerialLink::HandleSerialFrame(const Frame &f) {
 }
 
 void SerialLink::TryReceiveOnce() {
+  // The SX1262 is not powered/configured until deferred init completes.
+  // Polling it before begin() pushes hundreds of garbage SPI
+  // transactions into a chip that has not run SetPacketType yet —
+  // begin() then "succeeds" but every later command dies with
+  // RADIOLIB_ERR_SPI_CMD_FAILED. Gate all radio use on readiness.
+  if (!g_radio_ready) {
+    return;
+  }
   auto rx = radio_->ReceiveBlocking(rx_timeout_ms_);
   if (!rx.has_value()) {
     return;
@@ -166,3 +249,9 @@ void SerialLink::DrainPendingOutgoing() {
 }
 
 } // namespace tether::bridge
+
+// Radio-readiness gate (C linkage so the C sketch files can reach it):
+// the mock backend (host tests) needs no bring-up, so the flag
+// defaults true; firmware clears it at the top of setup() and sets it
+// once Configure()/begin() completes.
+extern "C" volatile bool g_radio_ready = true;

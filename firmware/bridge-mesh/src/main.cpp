@@ -31,6 +31,16 @@
 #include "lora_radiolib.h"
 #include "serial_link.h"
 
+extern "C" volatile bool g_radio_ready;  // serial_link.cpp
+
+int16_t g_begin_st = 999;
+int16_t g_tcxo_st = 999;
+uint8_t (*g_probe_reg)(uint32_t) = nullptr;
+uint8_t (*g_probe_status)() = nullptr;
+extern uint8_t g_ver[4];
+extern int16_t (*g_probe_ver)(uint8_t*);
+std::shared_ptr<tether::bridge::LoRaRadio> g_radio_pending;
+
 namespace {
 
 // Hardware watchdog feeding period. The nRF52840 WDT is configured
@@ -121,6 +131,7 @@ volatile uint32_t *g_wdt = nullptr; // set in setup()
 } // namespace
 
 void setup() {
+  g_radio_ready = false;
 #ifdef TETHER_BRINGUP
   // Blink sanity FIRST, before anything can hang: RAK4631 RGB LED green=
   // P1.03 (Arduino 35), blue=P1.04 (36), active-high (meshtastic
@@ -187,18 +198,38 @@ void setup() {
   auto radio = std::make_shared<tether::bridge::LoRaRadio>(backend);
 
   // Initialize with the default preset (research.md §6.1).
-  radio->Init(tether::bridge::Preset::Default());
-  radio->SetChannel(0); // US915 ch 0 = 902.3 MHz
+  // SX126X_POWER_EN (meshtastic variant.h: pin 37) — the WisBlock
+  // carrier gates the SX1262's 3.3V rail through this core pin. We were
+  // never driving it: begin() returned RADIOLIB_ERR_SPI_CMD_FAILED (-2)
+  // against an unpowered transceiver. Power up BEFORE any SPI command.
+  // WisBlock carrier power chain, both gates must be HIGH or the
+  // SX1262 is unpowered (raw SPI reads 0x00, begin -> -2):
+  //   PIN_3V3_EN (34): the carrier's 3V3 rail (WB_IO2) — feeds the module
+  //   SX126X_POWER_EN (37): the transceiver's own enable
+  pinMode(34, OUTPUT);
+  digitalWrite(34, HIGH);
+  pinMode(37, OUTPUT);
+  digitalWrite(37, HIGH);
+  delay(20);  // rail settle
+  // Deferred to loop() so the host has a chance to attach its CDC reader
+  // and actually SEE the begin()/SPI debug output.
+  g_radio_pending = radio;
 
   // Construct the serial link: ArduinoHardwareSerial + LoRaRadio.
   auto serial_port = std::make_shared<ArduinoHardwareSerial>(Serial);
   g_link = std::make_shared<tether::bridge::SerialLink>(serial_port, radio);
+  // Poll the radio with a real dwell time: rx_timeout_ms_ defaulted to
+  // 0, turning receive() into a 20k Hz SPI hammer that never let the
+  // SX1262 complete a receive cycle (every command -> -2).
+  g_link->SetReceiveTimeoutMs(100);
 
   Serial.println("tether: bridge ready");
 }
 
 #ifdef TETHER_BEACON
 void loop() {
+  static uint32_t hb=0; if(millis()-hb>3000){hb=millis(); Serial.println("[BR] alive"); Serial.flush();}
+
   static uint32_t last = 0;
   static uint32_t seq = 0;
   if (millis() - last >= 1000) {
@@ -227,6 +258,38 @@ void loop() {
 
 #if !defined(TETHER_BRINGUP) && !defined(TETHER_BEACON)
 void loop() {
+  extern int16_t g_begin_st; extern int16_t g_tcxo_st;
+  static bool boot_printed = false;
+  if (!boot_printed) { boot_printed = true;
+    Serial.println("[BR] BOOTv9 " __DATE__ " " __TIME__);
+    Serial.flush();
+  }
+  // Post-DFU bounce: nrfutil's "Activate" reset does NOT always let
+  // mcuboot finish the slot swap on the first boot (observed: stale
+  // image despite "Device programmed"). Sending 'R' on CDC within the
+  // first 2 s forces a clean second reset so the swap lands.
+  if (millis() < 2000) {
+    while (Serial.available() > 0 && Serial.read() == 'R') {
+      Serial.println("[BR] R received -> system reset");
+      Serial.flush();
+      NVIC_SystemReset();
+    }
+  }
+  if (g_radio_pending && millis() > 6000) {
+    auto r = g_radio_pending; g_radio_pending = nullptr;
+    Serial.println("[BR] deferred radio init...");
+    r->Init(tether::bridge::Preset::Default());
+    r->SetChannel(0);
+    Serial.printf("[BR] deferred init done begin=%d tcxo=%d\n",(int)g_begin_st,(int)g_tcxo_st);
+  }
+  static uint32_t hb=0; if(millis()-hb>3000){hb=millis();
+    // Probe calls disabled: raw SPI pokes between real traffic can
+    // perturb chip state. begin=0 in the line is the health signal.
+    extern int16_t g_rx_last_st; extern uint32_t g_rx_calls, g_rx_hits;
+    const int busy_lv = digitalRead(46), dio1_lv = digitalRead(47);
+    extern uint32_t g_spi_reinit, g_spi_ok, g_rst_pulses; extern int16_t g_spi_post_st; extern uint8_t g_spi_post_v0;
+    extern float g_noise_rssi, g_last_rssi;
+    Serial.printf("[BR] alive " __TIME__ " begin=%d calls=%u hits=%u st=%d busy=%d dio1=%d spiR=%u ok=%u rst=%u pst=%d pv=%c nrssi=%.1f hrssi=%.1f\n",(int)g_begin_st,g_rx_calls,g_rx_hits,(int)g_rx_last_st,busy_lv,dio1_lv,g_spi_reinit,g_spi_ok,g_rst_pulses,(int)g_spi_post_st,(char)g_spi_post_v0,g_noise_rssi,g_last_rssi); Serial.flush();}
   static uint32_t last_feed_ms = 0;
 
   // Drive the serial link: drain serial → configure/TX, attempt

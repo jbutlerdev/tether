@@ -13,7 +13,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MESHFW="${MESHFW:-/tmp/meshfw}"
-MESH_TAG="v2.7.26.54e0d8d"
+MESH_TAG="${MESH_TAG:-v2.7.26.54e0d8d}"
 TOOLCHAIN="$HOME/.platformio/packages/toolchain-gccarmnoneeabi@1.90301.200702/bin"
 OBJCOPY="$TOOLCHAIN/arm-none-eabi-objcopy"
 MKUF2="${MKUF2:-$HERE/scripts/mkuf2.py}"   # familyID 0xADA52840 — see scripts/mkuf2.py header
