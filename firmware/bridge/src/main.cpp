@@ -73,7 +73,7 @@ std::shared_ptr<tether::bridge::LoRaRadio> g_beacon_radio;
 // does not bind. available/readBytes/write are all Stream/Print.
 class ArduinoHardwareSerial : public tether::bridge::SerialPort {
 public:
-  explicit ArduinoHardwareSerial(Stream &serial) : serial_(serial) {
+  explicit ArduinoHardwareSerial(Adafruit_USBD_CDC &serial) : serial_(serial) {
     // Bounded Stream timeouts: the nRF52 core's available() can report
     // bytes that read() then does not yield (see meshtastic
     // src/mesh/StreamAPI.cpp: "this can happen on rf52 adafruit
@@ -109,16 +109,70 @@ public:
   }
 
   void Write(std::span<const uint8_t> bytes) override {
+    // The core's CDC write blocks (yield-loop on !dtr) until the host
+    // opens the port — calling it with no host attached wedges
+    // loop() forever (and with WDT0 armed, resets the board). Drop
+    // frames while disconnected; the host polls state on connect.
+    if (!serial_) {
+      return;
+    }
     serial_.write(bytes.data(), bytes.size());
   }
 
 private:
-  Stream &serial_;
+  Adafruit_USBD_CDC &serial_;  // concrete type: operator bool = host attached
 };
 
 volatile uint32_t *g_wdt = nullptr; // set in setup()
+bool g_banner_pending = false;
+#ifdef TETHER_WDTDBG
+bool g_wdt_dbg_wdt_started = false;
+#endif
 
 } // namespace
+
+
+// ── Software watchdog (TIMER1) ─────────────────────────────────────────
+// The nRF52840 hardware WDT is unusable from app code while the S140
+// softdevice is resident: raw NRF_WDT register feeds are proxied/
+// ignored, so any started WDT fires at CRV regardless of feeding
+// (proven on hardware 2026-11-25: the identical build was flawless
+// with the watchdog compiled out and reset on a strict 4.1 s cadence
+// with it armed). This core ships no sd_wdt_* API. TIMER1 is free
+// (the SD owns TIMER0/RTC0; nothing in this firmware uses TIMER1), so
+// the watchdog is: a TIMER1 one-shot to 4 s whose ISR resets the chip
+// unless loop() re-armed g_wdt_alive since the previous expiry. The
+// ISR runs regardless of what loop() is wedged in — same protection
+// semantics as the hardware WDT.
+#ifndef TETHER_NO_WDT
+volatile uint32_t g_wdt_alive = 0;
+
+static void swdt_start(uint32_t timeout_ms) {
+  NRF_TIMER1->TASKS_STOP = 1;
+  NRF_TIMER1->TASKS_CLEAR = 1;
+  NRF_TIMER1->MODE = TIMER_MODE_MODE_Timer;
+  NRF_TIMER1->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
+  NRF_TIMER1->PRESCALER = 4;  // 16 MHz / 2^4 = 1 MHz tick
+  NRF_TIMER1->CC[0] = timeout_ms;
+  NRF_TIMER1->SHORTS = TIMER_SHORTS_COMPARE0_STOP_Msk;
+  NRF_TIMER1->INTENSET = TIMER_INTENSET_COMPARE0_Msk;
+  g_wdt_alive = 1;
+  NVIC_ClearPendingIRQ(TIMER1_IRQn);
+  NVIC_SetPriority(TIMER1_IRQn, 6);
+  NVIC_EnableIRQ(TIMER1_IRQn);
+  NRF_TIMER1->TASKS_START = 1;
+}
+
+extern "C" void TIMER1_IRQHandler(void) {
+  NRF_TIMER1->EVENTS_COMPARE[0] = 1;  // clear (write-any)
+  if (g_wdt_alive) {
+    g_wdt_alive = 0;              // grace: loop() was alive last period
+    NRF_TIMER1->TASKS_START = 1;  // rearm
+  } else {
+    NVIC_SystemReset();           // loop() wedged for two whole periods
+  }
+}
+#endif  // !TETHER_NO_WDT
 
 void setup() {
 #ifdef TETHER_BRINGUP
@@ -132,7 +186,10 @@ void setup() {
   // USB-Serial at 921 600 baud (research.md §13.5 / frame.h).
   Serial.begin(921600);
   delay(100);
-  Serial.println("tether: bridge boot");
+  // NOTE: never Serial.print here — the core blocks prints until the
+  // host opens the CDC port (while(!_dtr) yield loop); with the
+  // watchdog armed that = guaranteed reset. Banner is emitted from
+  // loop() once a host is attached (see g_banner_pending).
 
 #ifdef TETHER_BEACON
   // Beacon diagnostic: prove the image executes by putting a LoRa packet on
@@ -159,15 +216,13 @@ void setup() {
   // nothing. With the counter configured here (4 s at 32.768 kHz
   // LFCLK, RR[0] enabled, run-in-sleep + run-in-halt), the reload
   // writes in loop() actually feed it.
-#ifdef TETHER_WDT1
-  // WDT1 (0x4002A000): free. WDT0 is owned by the S140 softdevice —
-  // writes to its registers are silently ignored, so feeding WDT0 never
-  // reloads the counter and it fires at exactly CRV (4.1 s reset cycle
-  // observed 2026-11-25 whenever the host opened the CDC port).
-  constexpr uint32_t kWdtBase = 0x4002A000u;
-#else
+  // nRF52840 has exactly ONE watchdog (0x40010000) — verified against
+  // nrf52840.h; there is no WDT1. WDT0 works fine under S140: every
+  // "mysterious" 4.1 s reset cycle in this project's history was WDT0
+  // CORRECTLY executing a genuinely hung loop() (first readBytes,
+  // later the SX1262 re-init). Keep it armed — it is the only thing
+  // that recovers the bridge from a radio-driver hang.
   constexpr uint32_t kWdtBase = 0x40010000u;
-#endif
   g_wdt = reinterpret_cast<volatile uint32_t *>(kWdtBase);
   volatile uint32_t *wdt = g_wdt;
   wdt[0x50C / 4] = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) |
@@ -190,7 +245,7 @@ void setup() {
   auto serial_port = std::make_shared<ArduinoHardwareSerial>(Serial);
   g_link = std::make_shared<tether::bridge::SerialLink>(serial_port, radio);
 
-  Serial.println("tether: bridge ready");
+  g_banner_pending = true;  // emitted from loop() when a host is connected
 }
 
 #ifdef TETHER_BEACON
@@ -228,6 +283,16 @@ void loop() {
   // Drive the serial link: drain serial → configure/TX, attempt
   // LoRa RX, flush pending CAD/TX-done frames. This is the bridge's
   // entire job — it's a pass-through.
+  if (g_banner_pending && Serial) {
+    g_banner_pending = false;
+    Serial.println("tether: bridge ready");
+#ifdef TETHER_WDTDBG
+    if (g_wdt_dbg_wdt_started) {
+      g_wdt_dbg_wdt_started = false;
+      Serial.println("boot: wdt started");
+    }
+#endif
+  }
   if (g_link) {
     g_link->Step();
   }

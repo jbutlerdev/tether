@@ -57,6 +57,16 @@ ConfigLoRa_t MakeConfig(const Preset &preset, float freq_mhz) {
 
 } // namespace
 
+// Expose RadioLib's protected raw FRF writer: SetFrequency needs a
+// register-level retune without the full begin() reload (see notes in
+// SetFrequency below). Subclass-with-using is the sanctioned C++ way;
+// it patches nothing inside RadioLib.
+class SX1262Tether : public SX1262 {
+public:
+  using SX1262::SX1262;  // inherit ctors
+  using SX1262::setFrequencyRaw;
+};
+
 class RadioLibBackend : public RadioBackend {
 public:
   RadioLibBackend(uint32_t pin_nss, uint32_t pin_reset, uint32_t pin_dio1,
@@ -76,12 +86,15 @@ public:
   }
 
   void SetFrequency(uint64_t frequency_hz) override {
-    // Modern RadioLib does not expose a public setFrequency on SX126x.
-    // Re-apply the entire config with the new frequency.
+    // Was: re-run begin() with a new config — a full chip re-init just
+    // to retune. Back-to-back begin() calls on this board (boot Init
+    // followed by SetChannel(0), or host kSetConfig/kSetChannel)
+    // deadlocked in the SX1262 busy-wait: boot wedged at SetChannel
+    // and WDT0 reset the bridge every 4 s (observed on hardware
+    // 2026-11-25). SX126x::setFrequencyRaw writes the FRF register
+    // directly — no chip reload, no reset pulse, no BUSY hazard.
     freq_mhz_ = static_cast<float>(frequency_hz) / 1000000.0f;
-    const ConfigLoRa_t cfg = MakeConfig(preset_, freq_mhz_);
-    radio_.begin(cfg);
-    radio_.setTCXO(1.8f);
+    radio_.setFrequencyRaw(freq_mhz_);
   }
 
   void WaitWhileBusy() override {
@@ -131,7 +144,7 @@ public:
 
 private:
   Module module_;
-  SX1262 radio_;
+  SX1262Tether radio_;
   int8_t pin_busy_;
   Preset preset_{};
   float freq_mhz_ = 902.3f; // US915 ch 0; matches Channel::FromIndex(0)

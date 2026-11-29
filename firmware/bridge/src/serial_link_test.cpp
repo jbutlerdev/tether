@@ -141,7 +141,8 @@ void test_serial_link_set_config_applies_preset() {
   std::vector<uint8_t> cfg_bytes = EncodeFrame(cfg);
   serial->Feed(std::span<const uint8_t>(cfg_bytes.data(), cfg_bytes.size()));
 
-  link.Step();
+  link.Step(); // decodes; parks the reconfig
+  link.Step(); // applies it (deferred radio init)
 
   TEST_ASSERT_EQUAL_INT(static_cast<int>(SpreadFactor::kSF12),
                         static_cast<int>(radio_backend->last_spread_factor));
@@ -414,7 +415,8 @@ void test_serial_link_set_config_various_sf_bw() {
     cfg.payload = payload;
     std::vector<uint8_t> bytes = EncodeFrame(cfg);
     serial->Feed(std::span<const uint8_t>(bytes.data(), bytes.size()));
-    link.Step();
+    link.Step(); // decode + park
+    link.Step(); // apply (deferred)
     TEST_ASSERT_EQUAL_INT(static_cast<int>(c.expected_sf),
                           static_cast<int>(radio_backend->last_spread_factor));
     TEST_ASSERT_EQUAL_INT(static_cast<int>(c.expected_bw),
@@ -463,7 +465,8 @@ void test_serial_link_set_channel_applies_frequency() {
   std::vector<uint8_t> cfg_bytes = EncodeFrame(cfg);
   serial->Feed(std::span<const uint8_t>(cfg_bytes.data(), cfg_bytes.size()));
 
-  link.Step();
+  link.Step(); // decode + park
+  link.Step(); // apply (deferred)
 
   TEST_ASSERT_EQUAL_UINT64(903'175'000ULL, radio_backend->last_frequency_hz);
 }

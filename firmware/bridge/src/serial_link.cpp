@@ -20,6 +20,19 @@ void SerialLink::QueueCadResult(bool channel_busy) {
 void SerialLink::QueueTxDone() { tx_done_queue_.push_back(true); }
 
 void SerialLink::Step() {
+  // 0. Apply any parked radio reconfiguration first (see
+  //    pending_config_ in the header): doing this before draining
+  //    the serial port means a hang here never strands frames that
+  //    already arrived.
+  if (pending_config_) {
+    pending_config_ = false;
+    radio_->Init(pending_preset_);
+  }
+  if (pending_channel_) {
+    pending_channel_ = false;
+    radio_->SetChannel(pending_ch_);
+  }
+
   // 1. Drain the serial port into the FrameDecoder.
   uint8_t buf[kReadChunkSize];
   while (serial_->Available() > 0) {
@@ -53,7 +66,9 @@ bool SerialLink::HandleSerialFrame(const Frame &f) {
     if (f.payload.size() < 1) {
       return false;
     }
-    return radio_->SetChannel(f.payload[0]);
+    pending_ch_ = f.payload[0];
+    pending_channel_ = true;
+    return true;
   }
 
   case FrameType::kSetConfig: {
@@ -107,7 +122,8 @@ bool SerialLink::HandleSerialFrame(const Frame &f) {
     p.coding_rate = static_cast<CodingRate>(cr);
     p.tx_power_dbm = static_cast<int8_t>(f.payload[3]);
     p.sync_word = f.payload[4];
-    radio_->Init(p);
+    pending_preset_ = p;
+    pending_config_ = true;
     return true;
   }
 
@@ -116,6 +132,12 @@ bool SerialLink::HandleSerialFrame(const Frame &f) {
     // to the link; the radio's driver decides what to do with
     // it (typically: an ACK frame on the LoRa side).
     radio_->Transmit(f.payload);
+    // RadioLib's transmit() is synchronous on this backend, so a
+    // completed call means the packet is off the air: report it.
+    // (Without this the bridge never emits kTxDone — QueueTxDone
+    // was previously only wired up in unit tests — and the host
+    // has no TX visibility at all.)
+    QueueTxDone();
     return true;
   }
 

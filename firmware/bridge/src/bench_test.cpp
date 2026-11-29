@@ -174,6 +174,12 @@ size_t DrainAndCollect(const MockSerialPort &serial,
   for (const auto &bytes : serial.writes) {
     auto f = DecodeFrame(std::span<const uint8_t>(bytes.data(), bytes.size()));
     if (f.has_value()) {
+      // kTxDone companion frames (emitted after every host kAck since
+      // 2026-11-25 for host-side TX visibility) are not data-plane
+      // traffic — skip them in this data collector.
+      if (f->type == FrameType::kTxDone) {
+        continue;
+      }
       out.push_back(f->payload);
       ++emitted;
     }

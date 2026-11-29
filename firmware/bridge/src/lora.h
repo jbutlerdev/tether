@@ -188,7 +188,26 @@ public:
   explicit LoRaRadio(std::shared_ptr<RadioBackend> backend)
       : backend_(std::move(backend)) {}
 
-  void Init(const Preset &preset) { backend_->Configure(preset); }
+  void Init(const Preset &preset) {
+    // Idempotent on purpose: the host stack (tetherd, tether-sendtext)
+    // re-sends the DEFAULT preset on every connect. Re-running the
+    // SX1262 begin() while the chip is live has been observed to wedge
+    // the busy-wait forever (2026-11-25, on-hardware) — an unchanged
+    // config must not re-init at all. When it genuinely changes, put
+    // the chip in Standby first so begin() starts from a quiesced
+    // radio.
+    if (has_applied_ && PresetEqual(applied_preset_, preset)) {
+      return;
+    }
+    // Only Standby when RE-configuring a live chip — calling it before
+    // the first Configure() busy-waits forever (chip unprogrammed).
+    if (has_applied_) {
+      backend_->Standby();
+    }
+    backend_->Configure(preset);
+    applied_preset_ = preset;
+    has_applied_ = true;
+  }
 
   // Returns true on success, false on out-of-range channel.
   bool SetChannel(uint8_t ch) {
@@ -196,7 +215,15 @@ public:
     if (!channel.has_value()) {
       return false;
     }
+    if (has_channel_ && applied_ch_ == ch) {
+      return true;  // idempotent: no live retune
+    }
+    if (has_channel_) {
+      backend_->Standby();
+    }
     backend_->SetFrequency(channel->frequency_hz);
+    applied_ch_ = ch;
+    has_channel_ = true;
     return true;
   }
 
@@ -219,6 +246,17 @@ public:
   void Standby() { backend_->Standby(); }
 
 private:
+  static bool PresetEqual(const Preset &a, const Preset &b) {
+    return a.spread_factor == b.spread_factor &&
+           a.bandwidth_hz == b.bandwidth_hz &&
+           a.coding_rate == b.coding_rate &&
+           a.tx_power_dbm == b.tx_power_dbm &&
+           a.sync_word == b.sync_word;
+  }
+  Preset applied_preset_{};
+  bool has_applied_ = false;
+  uint8_t applied_ch_ = 0;
+  bool has_channel_ = false;
   std::shared_ptr<RadioBackend> backend_;
 };
 
