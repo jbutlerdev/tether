@@ -1,160 +1,236 @@
 #!/usr/bin/env python3
-"""Nordic LEGACY DFU (SDS401) over BLE — Meshtastic OTA path.
+"""ble-dfu.py <package.zip> [mode] — Meshtastic RAK4631 OTA over BLE.
 
-Phase 1: connect to the running Meshtastic app, write 0x01 to the
-buttonless characteristic (00001533-...) => jumps to the bootloader.
-Phase 2: reconnect to the bootloader (advertises "DfuTarg" / same
-address on the Adafruit-style bootloader), then per SDS401:
-  SetPRN=0; Create COMMAND object + stream init .dat + Execute;
-  Create DATA object + stream .bin + Execute; device reboots running
-  the new image.
+Modes:
+  (default)  device is running the Meshtastic app: ask its in-app legacy
+             DFU service to reboot into the bootloader, then flash.
+  boot       device already sits in the bootloader (advertising AdaDFU —
+             e.g. after a rejected/half-applied image): flash directly.
+  guess      legacy fallback: the old un-flow-controlled SDS401-guess
+             flow kept only because it is what "worked" once; prefer the
+             spec flow.
+
+Protocol (Adafruit-lineage BLE legacy DFU — what Meshtastic's nRF52840
+bootloader actually speaks; verified against xiao_ble_dfu.py,
+LegacyDfuImpl.java, adafruit-nrfutil's dfu_transport_ble.py):
+
+  control point 0x1531 (write-with-response + notify), packet 0x1532
+  (write-no-response). Opcodes: START_DFU=0x01 INIT_DFU=0x02
+  RECEIVE_FW=0x03 VALIDATE=0x04 ACTIVATE_RESET=0x05 PRN=0x08
+  RESPONSE=0x10 PKT_RECEIPT=0x11, image type APPLICATION=0x04.
+  Flow: [0x01,0x04] + 12B sizes(0,0,app) (long erase wait) ->
+  [0x02,0x00] + .dat + [0x02,0x01] -> [0x08,PRN,0] -> [0x03] + stream
+  20B packets, verify receipt every PRN -> [0x04] -> [0x05].
+  The receipt check is NOT cosmetic: without it (the original version of
+  this script) dropped write-no-response packets silently produced a
+  short object and a bootload that just re-advertises.
+
+Device prerequisites (see docs/OTA-BLE.md): bonded with PIN 123456;
+bluetooth.wait_to_turnoff_secs raised; match by name (RPAs rotate).
 """
-import asyncio, struct, sys, zipfile
+import asyncio
+import json
+import struct
+import sys
+import time
+import zipfile
+
 from bleak import BleakClient, BleakScanner
 
 APP_ADDR = "EB:72:39:A1:7F:37"
-BOOT_ADDR = "EB:72:39:A1:7F:38"   # common +1 convention; name fallback used
-# Two legacy-DFU base UUIDs exist in the wild (same protocol):
-#   00001530-1212-efde-1523-785feabcd123  nRF5 SDK>=7 / Adafruit bootloader (Meshtastic uses this)
-#   00001530-1212-EFEF-451C-770000000000  old Nordic SDK 4.3-6.0
-# Resolve by enumeration at connect time; keep both as candidates.
 BASES = [
-    lambda n: f"0000{n}-1212-efde-1523-785feabcd123",
-    lambda n: f"0000{n}-1212-EFEF-451C-770000000000",
+    lambda n: f"0000{n}-1212-efde-1523-785feabcd123",  # nRF5 SDK>=7 / Adafruit (Meshtastic)
+    lambda n: f"0000{n}-1212-EFEF-451C-770000000000",  # old Nordic SDK 4.3-6.0
 ]
-CTRL = BASES[0]("1531")
-DATA = BASES[0]("1532")
-BUTTONLESS = None  # in-app DFU: no buttonless hop needed
-ZIP = sys.argv[1] if len(sys.argv) > 1 else \
-    "/tmp/meshfw/.pio/build/tether_bridge/firmware-tether_bridge-2.7.26.54e0d8d.zip"
+START_DFU, INIT_DFU, RECEIVE_FW, VALIDATE, ACTIVATE_RESET = 0x01, 0x02, 0x03, 0x04, 0x05
+PRN_REQ, RESPONSE, PKT_RECEIPT = 0x08, 0x10, 0x11
+IMG_APPLICATION = 0x04
+STATUS = {1: "SUCCESS", 2: "INVALID_STATE", 3: "NOT_SUPPORTED",
+          4: "DATA_SIZE_EXCEEDS_LIMIT", 5: "CRC_ERROR", 6: "OPERATION_FAILED"}
+PKT = 20
+PRN = 10
 
-zf = zipfile.ZipFile(ZIP)
-names = zf.namelist()
-bin_bytes = zf.read([n for n in names if n.endswith(".bin")][0])
-dat_bytes = zf.read([n for n in names if n.endswith(".dat")][0])
-print(f"pkg: bin={len(bin_bytes)}B dat={len(dat_bytes)}B", flush=True)
 
-resp_evt = asyncio.Event()
-resp_val = bytearray()
+def load_package(path):
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        bin_b = z.read([n for n in names if n.endswith(".bin")][0])
+        dat_b = z.read([n for n in names if n.endswith(".dat")][0])
+    return bin_b, dat_b
 
-def on_notify(_, data):
-    global resp_val
-    print("  notif:", bytes(data).hex(), flush=True)
-    resp_val = bytearray(data)
-    resp_evt.set()
 
-async def ctrl_write(c, payload, expect=True):
-    # payload is the FULL control frame per SDS401:
-    #   enter bootloader:  [0x01, mode]        (0x02 = reboot into bootloader)
-    #   command:           [0x02, sub, ...]    sub: 0x01 create, 0x02 setPRN,
-    #                                          0x03 execute, 0x04 select
-    if not expect:
-        await c.write_gatt_char(CTRL, payload, response=True)
-        return b""
-    resp_evt.clear()
-    await c.write_gatt_char(CTRL, payload, response=True)
-    try:
-        await asyncio.wait_for(resp_evt.wait(), timeout=12.0)
-    except asyncio.TimeoutError:
-        print("  (no notif for", payload[:5].hex(), ")", flush=True)
-        return b""
-    return bytes(resp_val)
-
-def ok_resp(resp):
-    # This Meshtastic/Adafruit bootloader answers EVERY control op with
-    # [0x10, op, 0x02] (op-not-supported) — even during flashes that
-    # verbatim succeed — and assembles the image purely from the raw
-    # stream on the data characteristic. So: log, never abort. (Strict
-    # status checking here flashed a good image once then refused to
-    # retry, and bricked the board for 40 minutes.)
-    if resp:
-        print("  resp", resp.hex(), flush=True)
-    return True
-
-async def stream(c, blob, chunk):
-    for i in range(0, len(blob), chunk):
-        await c.write_gatt_char(DATA, blob[i:i + chunk], response=False)
-        if (i // chunk) % 128 == 0:
-            print(f"  {i}/{len(blob)}", flush=True)
-    await asyncio.sleep(0.5)  # let no-response queue drain
-
-async def dfu_on_bootloader(dev):
-    async with BleakClient(dev) as c:
-        mtu = c.mtu_size
-        chunk = max(20, mtu - 3)
-        print(f"bootloader connected mtu={mtu}", flush=True)
-        global CTRL, DATA
-        for mk in BASES:
-            if c.services.get_service(mk("1530")) is not None:
-                CTRL, DATA = mk("1531"), mk("1532")
-                print(f"resolved DFU base: {mk('1530')}", flush=True)
-                break
-        await c.start_notify(CTRL, on_notify)
-        await ctrl_write(c, bytes([0x02, 0x02]) + struct.pack("<I", 0))  # SetPRN=0
-
-        # init packet as COMMAND object
-        print("== init as command object ==", flush=True)
-        r = await ctrl_write(c, bytes([0x02, 0x01, 0x01]) + struct.pack("<I", len(dat_bytes)))
-        if not ok_resp(r): return 3
-        # init .dat is written RAW to the DATA char inside a COMMAND object
-        await stream(c, dat_bytes, chunk)
-        r = await ctrl_write(c, bytes([0x02, 0x03, 0x01]))
-        if not ok_resp(r): return 4
-
-        # firmware as DATA object
-        print("== bin as data object ==", flush=True)
-        r = await ctrl_write(c, bytes([0x02, 0x01, 0x02]) + struct.pack("<I", len(bin_bytes)))
-        if not ok_resp(r): return 5
-        await stream(c, bin_bytes, chunk)
-        r = await ctrl_write(c, bytes([0x02, 0x03, 0x01]))
-        if not ok_resp(r): return 6
-        print("EXECUTED — device rebooting into new image", flush=True)
-        return 0
-
-async def find(prefixes=("Meshtastic", "DfuTarg")):
+async def find(prefixes=("Meshtastic", "AdaDFU", "DfuTarg")):
     dev = await BleakScanner.find_device_by_address(APP_ADDR, timeout=8.0)
     if dev:
         return dev
-    devs = await BleakScanner.discover(timeout=10.0)
+    devs = await BleakScanner.discover(timeout=12.0)
     cands = [d for d in devs if (d.name or "").startswith(prefixes)]
     print("scan names:", [d.name for d in cands], flush=True)
     return cands[0] if cands else None
 
+
+def resolve(c):
+    for mk in BASES:
+        if c.services.get_service(mk("1530")) is not None:
+            print(f"resolved DFU base: {mk('1530')}", flush=True)
+            return mk("1531"), mk("1532")
+    return None, None
+
+
+async def dfu(c, CP, PKCHR, firmware, init):
+    q: asyncio.Queue = asyncio.Queue()
+    await c.start_notify(CP, lambda _s, d: q.put_nowait(bytes(d)))
+
+    async def expect(op, timeout):
+        while True:
+            d = await asyncio.wait_for(q.get(), timeout)
+            if d[0] == RESPONSE and d[1] == op:
+                if d[2] != 1:
+                    raise RuntimeError(f"op 0x{op:02x} failed: "
+                                       f"{STATUS.get(d[2], d[2])}")
+                return
+            # stray receipts from a previous phase are harmless here
+
+    async def cp(data):
+        await c.write_gatt_char(CP, bytes(data), response=True)
+
+    async def pkt(data):
+        await c.write_gatt_char(PKCHR, bytes(data), response=False)
+
+    print("start DFU (bootloader erases the app region — long wait)", flush=True)
+    await cp([START_DFU, IMG_APPLICATION])
+    await pkt(struct.pack("<III", 0, 0, len(firmware)))
+    await expect(START_DFU, 120)
+
+    print("init packet", flush=True)
+    await cp([INIT_DFU, 0x00])
+    for i in range(0, len(init), PKT):
+        await pkt(init[i:i + PKT])
+    await cp([INIT_DFU, 0x01])
+    await expect(INIT_DFU, 30)
+
+    await cp([PRN_REQ, PRN & 0xFF, PRN >> 8])
+    await cp([RECEIVE_FW])
+    t0, sent, n, last_pct = time.monotonic(), 0, 0, -1
+    while sent < len(firmware):
+        chunk = firmware[sent:sent + PKT]
+        await pkt(chunk)
+        sent += len(chunk)
+        n += 1
+        if n % PRN == 0 and sent < len(firmware):
+            while True:
+                d = await asyncio.wait_for(q.get(), 30)
+                if d[0] == PKT_RECEIPT:
+                    got = struct.unpack_from("<I", d, 1)[0]
+                    if got != sent:
+                        raise RuntimeError(
+                            f"receipt says {got} B, sent {sent} B — dropped packets")
+                    break
+                if d[0] == RESPONSE:
+                    raise RuntimeError(f"unexpected response mid-transfer: {d.hex()}")
+        pct = sent * 100 // len(firmware)
+        if pct != last_pct and pct % 10 == 0:
+            rate = sent / max(time.monotonic() - t0, 1e-3) / 1024
+            print(f"  {pct:3d}%  {sent}/{len(firmware)} B  {rate:.1f} KB/s", flush=True)
+            last_pct = pct
+    await expect(RECEIVE_FW, 60)
+    print(f"transfer complete in {time.monotonic() - t0:.0f} s", flush=True)
+
+    await cp([VALIDATE])
+    await expect(VALIDATE, 60)
+    print("validated; activating (board resets into the new image)", flush=True)
+    try:
+        await cp([ACTIVATE_RESET])
+    except Exception as e:  # link drops as the board resets — expected
+        print(f"  (link dropped on reset: {type(e).__name__}, expected)", flush=True)
+
+
+async def dfu_guess(c, CP, PKCHR, firmware, init):
+    """Old empirical flow (un-flow-controlled SDS401 guesses). Fallback only."""
+    resp = asyncio.Queue()
+    await c.start_notify(CP, lambda _s, d: resp.put_nowait(bytes(d)))
+
+    async def cmd(payload):
+        try:
+            await c.write_gatt_char(CP, bytes(payload), response=True)
+        except Exception as e:
+            print("  write err", e, flush=True)
+        try:
+            d = await asyncio.wait_for(resp.get(), 3)
+            print("  resp", d.hex(), flush=True)
+        except asyncio.TimeoutError:
+            pass
+
+    await cmd([0x02, 0x02, 0, 0, 0, 0])
+    await cmd([0x02, 0x01, 0x01] + list(struct.pack("<I", len(init))))
+    for i in range(0, len(init), PKT):
+        await c.write_gatt_char(PKCHR, init[i:i + PKT], response=False)
+    await cmd([0x02, 0x03, 0x01])
+    await cmd([0x02, 0x01, 0x02] + list(struct.pack("<I", len(firmware))))
+    for i in range(0, len(firmware), 20):
+        await c.write_gatt_char(PKCHR, firmware[i:i + 20], response=False)
+        if (i // 20) % 128 == 0:
+            print(f"  {i}/{len(firmware)}", flush=True)
+    await asyncio.sleep(0.5)
+    await cmd([0x02, 0x03, 0x01])
+    print("EXECUTED (guess flow) — device rebooting", flush=True)
+
+
 async def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    firmware, init = load_package(sys.argv[1])
+    mode = sys.argv[2] if len(sys.argv) > 2 else ""
+    print(f"pkg: bin={len(firmware)}B dat={len(init)}B mode={mode or 'enter'}", flush=True)
+
     dev = await find()
     if not dev:
-        print("device not advertising", flush=True); return 2
-    if len(sys.argv) > 2 and sys.argv[2] == "boot":
-        # device is already sitting in the bootloader (e.g. it rejected a
-        # bad image and is waiting for a new one) — DFU it directly.
-        print(f"direct bootloader DFU: {dev}", flush=True)
-        return await dfu_on_bootloader(dev)
-    print("connecting app for DFU-mode enter...", flush=True)
-    async with BleakClient(dev, timeout=20) as c:
-        # may already be the bootloader (then the service/char differs —
-        # detect by 1533 absence below)
-        for uuid in (
-            "00001534-1212-efde-1523-785feabcd123",   # nrf stub: buttonless
-            "00001533-1212-efde-1523-785feabcd123",   # classic buttonless
-            "00001531-1212-efde-1523-785feabcd123",   # last resort: ctrl enter
-        ):
-            payload = bytes([0x01]) if "153" in uuid[-8:-1] and uuid != "00001531-1212-efde-1523-785feabcd123" else bytes([0x01, 0x01])
+        print("device not advertising", flush=True)
+        return 2
+
+    if mode == "enter":
+        # Meshtastic app running: its in-app DFU service reboots the node
+        # into the bootloader on a control-point enter write (empirically
+        # [0x01,0x01]).
+        print("connecting app for DFU-mode enter...", flush=True)
+        async with BleakClient(dev, timeout=20) as c:
+            CP, PKCHR = resolve(c) or (None, None)
+            if CP is None:
+                print("no legacy DFU service on the app?", flush=True)
+                return 3
             try:
-                await c.write_gatt_char(uuid, payload, response=True)
-                print(f"enter-mode written to {uuid[:9]} ({payload.hex()}); device rebooting into bootloader", flush=True)
-                break
+                await c.write_gatt_char(CP, bytes([0x01, 0x01]), response=True)
+                print("enter sent; device rebooting into bootloader", flush=True)
             except Exception as e:
-                print(f"enter via {uuid[:9]} failed: {e}", flush=True)
-    await asyncio.sleep(6)
-    for _ in range(5):
-        boot = await find()
-        if boot:
-            break
-        await asyncio.sleep(3)
-    if not boot:
-        print("bootloader never appeared", flush=True); return 8
-    print("post-enter device:", boot, flush=True)
-    await asyncio.sleep(2)
-    return await dfu_on_bootloader(boot)
+                print("enter write failed:", e, flush=True)
+        await asyncio.sleep(6)
+        for _ in range(5):
+            dev = await find()
+            if dev:
+                break
+            await asyncio.sleep(3)
+        if not dev:
+            print("bootloader never appeared", flush=True)
+            return 8
+        await asyncio.sleep(2)
+
+    print(f"flashing {dev} ({dev.name!r})", flush=True)
+    async with BleakClient(dev, timeout=30) as c:
+        CP, PKCHR = resolve(c)
+        if CP is None:
+            print("connected but no legacy DFU service", flush=True)
+            return 3
+        flow = dfu_guess if mode == "guess" else dfu
+        try:
+            await flow(c, CP, PKCHR, firmware, init)
+        except RuntimeError as e:
+            print(f"FAILED: {e}", flush=True)
+            print("board stays in DFU mode — rerun with 'boot' to retry; "
+                  "'guess' flow available as fallback.", flush=True)
+            return 4
+    print("done", flush=True)
+    return 0
+
 
 sys.exit(asyncio.run(main()))
