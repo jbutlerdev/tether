@@ -36,6 +36,8 @@ func main() {
 		convHex  = flag.String("conv", "54657468657254657374303132333435",
 			"32 hex chars (16-byte conversation id) — the M5 keys its screen row on this")
 		txWait = flag.Duration("wait", 5*time.Second, "how long to wait for kTxDone")
+		count  = flag.Int("count", 1, "repeat the transmission N times (covers RX windows)")
+		gap    = flag.Duration("gap", 300*time.Millisecond, "spacing between repeated transmissions")
 	)
 	flag.Parse()
 
@@ -106,18 +108,26 @@ func main() {
 		Payload:         ciBytes,
 	}
 
-	if err := tr.Send(ctx, env); err != nil {
-		fmt.Fprintf(os.Stderr, "send: %v\n", err)
-		os.Exit(1)
+	dones := 0
+	for i := 0; i < *count; i++ {
+		if i > 0 {
+			time.Sleep(*gap)
+		}
+		env.SeqNum = uint32(i)
+		env.MessageId = uint32(time.Now().UnixNano() & 0xFFFFFFFF)
+		if err := tr.Send(ctx, env); err != nil {
+			fmt.Fprintf(os.Stderr, "send #%d: %v\n", i, err)
+			break
+		}
+		fmt.Printf("sent UI_UPDATE #%d %q (conv %s) — waiting for kTxDone…\n", i, name, *convHex)
+		select {
+		case <-txDone:
+			dones++
+			fmt.Printf("RESULT #%d: kTxDone — off the air\n", i)
+		case <-time.After(*txWait):
+			fmt.Printf("RESULT #%d: no kTxDone within %v\n", i, *txWait)
+		}
 	}
-	fmt.Printf("sent UI_UPDATE %q (conv %s) — waiting for kTxDone…\n", name, *convHex)
-
-	select {
-	case <-txDone:
-		fmt.Println("RESULT: kTxDone — packet is off the air. Check the M5 screen/serial.")
-	case <-time.After(*txWait):
-		fmt.Println("RESULT: no kTxDone within", *txWait, "— bridge did not confirm TX")
-		os.Exit(1)
-	}
+	fmt.Printf("SUMMARY: %d/%d transmissions confirmed by kTxDone\n", dones, *count)
 	tr.Close()
 }
