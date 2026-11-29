@@ -19,6 +19,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -38,6 +40,10 @@ func main() {
 		txWait = flag.Duration("wait", 5*time.Second, "how long to wait for kTxDone")
 		count  = flag.Int("count", 1, "repeat the transmission N times (covers RX windows)")
 		gap    = flag.Duration("gap", 300*time.Millisecond, "spacing between repeated transmissions")
+		sf     = flag.Int("sf", 11, "spreading factor (6..12)")
+		bwKhz  = flag.Int("bw", 125, "bandwidth kHz (125|250|500)")
+		cr     = flag.Int("cr", 8, "coding rate denominator (5..8 => 4/5..4/8)")
+		syncS  = flag.String("sync", "f3", "sync word (hex, e.g. f3 or 2b)")
 	)
 	flag.Parse()
 
@@ -74,12 +80,17 @@ func main() {
 
 	// Same preset as the bridge firmware default and the M5: US ch0,
 	// SF11 / BW125 / CR 4/8 / sync 0xF3.
+	syncWord, perr := strconv.ParseUint(*syncS, 16, 8)
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "bad -sync %q: %v\n", *syncS, perr)
+		os.Exit(1)
+	}
 	if err := tr.Init(ctx, radio.Preset{
-		SpreadingFactor: 11,
-		BandwidthHz:     125000,
-		CodingRate:      8,
+		SpreadingFactor: uint8(*sf),
+		BandwidthHz:     uint32(*bwKhz) * 1000,
+		CodingRate:      uint8(*cr),
 		TxPowerDbm:      20,
-		SyncWord:        0xF3,
+		SyncWord:        uint8(syncWord),
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "transport init: %v\n", err)
 		os.Exit(1)
@@ -129,5 +140,14 @@ func main() {
 		}
 	}
 	fmt.Printf("SUMMARY: %d/%d transmissions confirmed by kTxDone\n", dones, *count)
+	time.Sleep(600 * time.Millisecond) // let the bridge flush its log lines
+	raw := tr.RawLog()
+	fmt.Printf("RAWLOG: %d bytes\n", len(raw))
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t != "" && len(t) < 160 {
+			fmt.Printf("BRIDGE: %s\n", t)
+		}
+	}
 	tr.Close()
 }

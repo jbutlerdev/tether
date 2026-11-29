@@ -66,6 +66,9 @@ type TransportConfig struct {
 // Transport implements radio.Radio over a serial port + the bridge
 // frame protocol. Construct with NewTransport.
 type Transport struct {
+	rawMu   sync.Mutex
+	raw     []byte
+	rawHead []byte
 	port       Port
 	logHandler LogHandler
 	cadHandler CadHandler
@@ -236,6 +239,34 @@ func (t *Transport) writeFrame(f Frame) error {
 // serial port, decoding frames, and dispatching them. kRxPacket
 // frames are decoded into Envelopes and sent to the rx channel.
 // Other frame types are dispatched to their handlers.
+// tap records raw bytes (including the bridge's non-framed console
+// log lines) into a bounded tail buffer so tools can show what the
+// firmware actually printed during a run.
+func (t *Transport) tap(b []byte) {
+	t.rawMu.Lock()
+	t.raw = append(t.raw, b...)
+	if len(t.raw) > 16384 {
+		t.raw = append(t.raw[:0], t.raw[len(t.raw)-8192:]...)
+	}
+	if len(t.rawHead) < 24000 {
+		t.rawHead = append(t.rawHead, b...)
+	}
+	t.rawMu.Unlock()
+}
+
+// RawLog returns the tail of everything the bridge wrote to the
+// serial port since the transport started, including unframed log
+// lines like "[BR] TX st=0 len=33".
+func (t *Transport) RawLog() []byte {
+	t.rawMu.Lock()
+	defer t.rawMu.Unlock()
+	out := make([]byte, len(t.raw))
+	copy(out, t.raw)
+	out = append(out, []byte("\n===HEAD===\n")...)
+	out = append(out, t.rawHead...)
+	return out
+}
+
 func (t *Transport) readLoop() {
 	defer close(t.done)
 	dec := NewFrameDecoder()
@@ -248,6 +279,7 @@ func (t *Transport) readLoop() {
 		}
 		n, err := t.port.Read(buf)
 		if n > 0 {
+			t.tap(buf[:n])
 			dec.Feed(buf[:n])
 			for {
 				f, ok := dec.Next()
