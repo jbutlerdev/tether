@@ -1,5 +1,9 @@
 #include "SX126x.h"
 
+#if defined(ESP_PLATFORM)
+#include "esp_log.h"
+#endif
+
 // this file contains implementation of all commands
 // supported by the SX126x SPI interface
 // in most cases, the names of methods match those in the datasheet
@@ -232,6 +236,8 @@ int16_t SX126x::setModulationParams(uint8_t sf, uint8_t bw, uint8_t cr, uint8_t 
   // 500/9/8  - 0x09 0x04 0x03 0x00 - SF9, BW125, 4/8
   // 500/11/8 - 0x0B 0x04 0x03 0x00 - SF11 BW125, 4/7
   const uint8_t data[4] = {sf, bw, cr, this->ldrOptimize};
+  ESP_LOGI("RLB", "SM-CALL sf=%02x bw=%02x cr=%02x ldro=%02x", sf, bw, cr,
+                 this->ldrOptimize);
   return(this->mod->SPIwriteStream(RADIOLIB_SX126X_CMD_SET_MODULATION_PARAMS, data, 4));
 }
 

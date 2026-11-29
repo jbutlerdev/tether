@@ -1,3 +1,4 @@
+#include <esp_log.h>
 #include "SX126x.h"
 
 #include <math.h>
@@ -137,6 +138,9 @@ int16_t SX126x::setCodingRate(uint8_t cr, bool longInterleave) {
 }
 
 int16_t SX126x::setSyncWord(uint8_t syncWord, uint8_t controlBits) {
+#if defined(ESP_PLATFORM)
+  ESP_LOGI("RLB", "SYNC-CALL word=%02x ctrl=%02x", syncWord, controlBits);
+#endif
   // check active modem
   if(getPacketType() != RADIOLIB_SX126X_PACKET_TYPE_LORA) {
     return(RADIOLIB_ERR_WRONG_MODEM);
@@ -794,6 +798,9 @@ int16_t SX126x::setFrequencyRaw(float freq) {
   // calculate raw value
   this->freqMHz = freq;
   uint32_t frf = (this->freqMHz * (uint32_t(1) << RADIOLIB_SX126X_DIV_EXPONENT)) / RADIOLIB_SX126X_CRYSTAL_FREQ;
+#if defined(ESP_PLATFORM)
+  ESP_LOGI("RLB", "FRF-CALL freq=%.4f frf=%08x", freq, (unsigned)frf);
+#endif
   return(setRfFrequency(frf));
 }
 

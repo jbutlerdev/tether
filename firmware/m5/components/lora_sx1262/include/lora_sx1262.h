@@ -84,6 +84,13 @@ public:
   virtual void Send(std::span<const uint8_t> packet) = 0;
   virtual std::optional<std::vector<uint8_t>> Receive(uint32_t timeout_ms) = 0;
   virtual bool StartCAD() = 0;
+  // Instantaneous channel RSSI (dBm) — bring-up diagnostic. Default 0
+  // so host mocks need no change.
+  virtual float Rssi() { return 0.0f; }
+  // Chip frequency-error estimator (Hz): updates ONLY while a preamble
+  // is physically being received. 0-always + peer TX active => no RF
+  // arrives at the antenna pin at all.
+  virtual float FreqError() { return 0.0f; }
   virtual void Sleep() = 0;
   virtual void Standby() = 0;
 };
@@ -144,6 +151,8 @@ public:
   // Block until a packet arrives or `timeout_ms` elapses. Returns
   // nullopt on timeout.
   std::optional<std::vector<uint8_t>> ReceiveBlocking(uint32_t timeout_ms);
+  float Rssi();
+  float FreqError();
 
   void Sleep();
   void Standby();

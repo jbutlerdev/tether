@@ -72,13 +72,47 @@ public:
   RadioLibBackend()
       : hal_(new EspHal(kPinSx1262Sck, kPinSx1262Miso, kPinSx1262Mosi,
                         /*host=*/SPI2_HOST, /*clockHz=*/8'000'000)),
-        module_(new SX1262(new Module(hal_.get(),
+        // SX1261 class: these LilyGo/RAK boards ship SX1261-marked
+// silicon (bridge's version reg reads "SX1261 V2D 2D02"); the
+// SX1262 class brings the chip up deaf (skipped 1261 power table /
+// calibrations). If the chip is a true 1262, begin() returns -2 and
+// the boot log says so loudly — revert both lines.
+        module_(new SX1261(new Module(hal_.get(),
                                       /*cs=*/kPinSx1262Cs,
                                       /*irq=*/kPinSx1262Irq,
                                       /*rst=*/kPinSx1262Reset,
                                       /*busy=*/kPinSx1262Busy))) {}
 
   void Configure(const Preset &preset) override {
+    if (begun_) {
+      // begin() is once-per-power-cycle. A second begin() hard-resets
+      // the chip mid-RX and permanently desyncs its command engine
+      // (bridge hardware: spiR==rst==3991 failure storm after a host
+      // kSetConfig re-Init). The public per-parameter setters are
+      // WaitWhileBusy-guarded and runtime-safe; the radio task's next
+      // receive() re-arms RX with the new packet params.
+      int16_t e1 = module_->setBandwidth(
+          static_cast<float>(preset.bandwidth_hz) / 1000.0f);
+      int16_t e2 = module_->setSpreadingFactor(
+          static_cast<int8_t>(preset.spread_factor));
+      int16_t e3 =
+          // longInterleave MUST be false: it selects the LR-FHSS interleave
+// map (cr 5 -> raw 05), an invalid modulation code in plain LoRa —
+// the chip then measures energy (RSSI fine) but never locks a
+// preamble (hits=0 forever, all status bytes healthy). Boot begin()
+// uses the false path, which is why boot params worked and every
+// console/host reconfig went silently deaf.
+module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
+      int16_t e4 = module_->setSyncWord(static_cast<uint8_t>(preset.sync_word));
+      int16_t e5 = module_->setOutputPower(preset.tx_power_dbm);
+      int16_t e6 = module_->setFrequency(freq_mhz_);
+      ESP_LOGI("tether.lora",
+               "reconfig sf=%d bw=%d cr=%d sync=%02x st=%d/%d/%d/%d/%d/%d",
+               (int)preset.spread_factor, (int)preset.bandwidth_hz,
+               (int)preset.coding_rate, (int)preset.sync_word, (int)e1, (int)e2,
+               (int)e3, (int)e4, (int)e5, (int)e6);
+      return;
+    }
     int8_t sf = static_cast<int8_t>(preset.spread_factor);
     float bw = static_cast<float>(preset.bandwidth_hz) / 1000.0f; // kHz
     uint8_t cr = static_cast<uint8_t>(preset.coding_rate);
@@ -87,9 +121,13 @@ public:
     //         uint8_t syncWord, int8_t power, uint16_t preambleLength,
     //         float tcxoVoltage, bool useRegulatorLDO)
     // (The old stub-driven call passed bw first and omitted freq.)
+    // SX1261 PA ceiling +14 dBm; 20 → INVALID_OUTPUT_POWER (-13) kills
+    // bring-up entirely (observed on the bridge).
+    const int8_t power =
+        (preset.tx_power_dbm > 14) ? 14 : preset.tx_power_dbm;
     int16_t err = module_->begin(
         /*freq=*/freq_mhz_, bw, sf, cr, preset.sync_word,
-        /*power=*/preset.tx_power_dbm, /*preambleLength=*/16,
+        /*power=*/power, /*preambleLength=*/16,
         /*tcxoVoltage=*/1.8f, /*useRegulatorLDO=*/false);
     if (err != RADIOLIB_ERR_NONE) {
       ESP_LOGE("tether.lora", "begin() failed: %d", err);
@@ -104,9 +142,14 @@ public:
     // with both sides healthy).
     int16_t lim = module_->setCurrentLimit(0.14f);
     int16_t sw = module_->setDio2AsRfSwitch(true);
-    int16_t rg = module_->setRxBoostedGainMode(true);
+    // SX1262-only register; our chip self-reports "SX1261 V2D" (T3-S3
+    // boards ship 1261/1262 swaps). Writing it on SX1261 kills the RX
+    // LNA — deaf RX with healthy telemetry. Meshtastic gates this off
+    // for these boards (board.use_rf_boost is unset for rak4631/tlora).
+    int16_t rg = RADIOLIB_ERR_NONE; // module_->setRxBoostedGainMode(true)
     ESP_LOGI("tether.lora", "rf-config ocp=%d dio2_sw=%d rxgain=%d", (int)lim,
              (int)sw, (int)rg);
+    begun_ = true;  // later Configure() calls take the safe setter path
   }
 
   void SetFrequency(uint64_t frequency_hz) override {
@@ -164,6 +207,9 @@ public:
     return std::vector<uint8_t>(buf, buf + n);
   }
 
+  float Rssi() override { return module_->getRSSI(); }
+  float FreqError() override { return module_->getFrequencyError(); }
+
   bool StartCAD() override {
     // v7 startChannelScan returns RADIOLIB_LORA_DETECTED when LoRa
     // activity is present; RADIOLIB_CHANNEL_FREE when the channel is
@@ -183,7 +229,8 @@ private:
   // Owned via a pointer so the destructor runs before the underlying
   // module is destroyed (the SX1262 object must outlive the SPI bus).
   std::unique_ptr<EspHal> hal_;
-  std::unique_ptr<SX1262> module_;
+  std::unique_ptr<SX1261> module_;
+  bool begun_ = false;  // full begin() done this power cycle?
   float freq_mhz_ = kDefaultFreqMhz;
 };
 
@@ -216,6 +263,20 @@ void LoraRadio::SetFrequencyHz(uint64_t frequency_hz) {
   Bus().Lock(portMAX_DELAY);
   backend_->SetFrequency(frequency_hz);
   Bus().Unlock();
+}
+
+float LoraRadio::Rssi() {
+  Bus().Lock(portMAX_DELAY);
+  float r = backend_->Rssi();
+  Bus().Unlock();
+  return r;
+}
+
+float LoraRadio::FreqError() {
+  Bus().Lock(portMAX_DELAY);
+  float r = backend_->FreqError();
+  Bus().Unlock();
+  return r;
 }
 
 bool LoraRadio::StartCAD() {

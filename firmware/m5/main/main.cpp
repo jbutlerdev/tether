@@ -477,6 +477,44 @@ extern "C" void app_main(void) {
         g_radio->SetFrequencyHz(902125000ULL);
         ESP_LOGI(kTag, "RADIOCFG: meshtastic LONG_FAST (SF11 BW250 CR45 sync2B 902.125)");
       }
+    } else if (c == 'n' || c == 'N') {
+      // Meshtastic-style air params at the TETHER frequency 902.3 MHz
+      // (the tether bridge's lowest US channel) so both transmitters
+      // — meshtastic nodes and our own bridge via CONFIG frames —
+      // can be A/B-tested against this one handheld at one freq.
+      if (g_radio) {
+        tether::m5::Preset p;
+        p.spread_factor = tether::m5::SpreadFactor::kSF11;
+        p.bandwidth_hz = tether::m5::BandwidthHz::k250kHz;
+        p.coding_rate = tether::m5::CodingRate::k4_5;
+        p.tx_power_dbm = 20;
+        p.sync_word = 0x2B;
+        g_radio->Init(p);
+        g_radio->SetFrequencyHz(902300000ULL);
+        ESP_LOGI(kTag, "RADIOCFG: mesh-like @ 902.3 (SF11 BW250 CR45 sync2B)");
+      }
+    } else if (c == 'c' || c == 'C') {
+      // CAD probe: preamble detection goes through BUSY only, NOT the
+      // DIO1 line — distinguishes "RF/demod dead" from "DIO1 IRQ dead".
+      if (g_radio) {
+        for (int i = 0; i < 10; ++i) {
+          bool free = g_radio->StartCAD();
+          ESP_LOGI(kTag, "CAD[%d]=%s rssi=%.1f", i, free ? "FREE" : "BUSY",
+                   (double)g_radio->Rssi());
+          vTaskDelay(pdMS_TO_TICKS(200));
+        }
+      }
+    } else if (c == 'v' || c == 'V') {
+      // Live RSSI samples: peer TX present => floor jumps ~30+ dB even
+      // if CFO/sync make the packet undecodable; floor unchanged => the
+      // RF path itself is dead.
+      if (g_radio) {
+        for (int i = 0; i < 10; ++i) {
+          ESP_LOGI(kTag, "RSSI[%d]=%.1f freqerr=%.1f", i,
+                   (double)g_radio->Rssi(), (double)g_radio->FreqError());
+          vTaskDelay(pdMS_TO_TICKS(120));
+        }
+      }
     } else if (c == 'd' || c == 'D') {
       if (g_radio) {
         g_radio->Init(tether::m5::Preset::Default());
