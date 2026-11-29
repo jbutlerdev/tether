@@ -61,16 +61,14 @@ async def ctrl_write(c, payload, expect=True):
     return bytes(resp_val)
 
 def ok_resp(resp):
-    if not resp:
-        return True
-    # Adafruit/nRF5-SDK ble_dfu emits [0x10, op, status]; old Nordic uses
-    # 0x60 (command resp) / 0x61 (init resp). status 0x01 == success.
-    if resp[0] in (0x10, 0x60, 0x61):
-        st = resp[2] if resp[0] == 0x60 and len(resp) > 2 else (
-            resp[1] if len(resp) > 1 else 0)
-        print(f"  resp[{resp[0]:#04x}] status={st:#04x}", flush=True)
-        return st == 0x01
-    print("  ?? resp", resp.hex(), flush=True)
+    # This Meshtastic/Adafruit bootloader answers EVERY control op with
+    # [0x10, op, 0x02] (op-not-supported) — even during flashes that
+    # verbatim succeed — and assembles the image purely from the raw
+    # stream on the data characteristic. So: log, never abort. (Strict
+    # status checking here flashed a good image once then refused to
+    # retry, and bricked the board for 40 minutes.)
+    if resp:
+        print("  resp", resp.hex(), flush=True)
     return True
 
 async def stream(c, blob, chunk):
