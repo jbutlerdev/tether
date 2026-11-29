@@ -117,3 +117,46 @@ printf 'exec /tmp/esp/bin/python /tmp/lwatch.py /dev/ttyACM1 30\n' | newgrp uucp
   `~/tether-artifacts/vanilla-meshtastic/firmware-rak4631-*.uf2`).
 - Never run tetherd and tether-sendtext concurrently: both claim the bridge
   serial port.
+
+## The mutual-deafness chain (2026-11-29) — both boards heard NOTHING for 24h
+
+Four independent bugs stacked; each one alone produces the same
+"everything healthy, hits=0" signature. All fixed; wire-verified.
+
+1. **The chips are SX1261, not SX1262.** The version register at 0x0320
+   reads `"SX1261 V2D 2D02"` on the bridge (and the MVS accepts the
+   SX1261 class too). RadioLib's SX1262 class matches the family string
+   and *silently* skips the 1261 power table/calibration bring-up: TX
+   completes, RX is stone deaf. Drive these boards with the **SX1261**
+   class. (`Found SX126x` boot log is the tell; the SPI read of 0x0320
+   returning all-zeros at cold boot is a separate 1 s power-up race —
+   the retry loop handles it.)
+2. **`setRxBoostedGainMode(true)` kills the 1261 RX LNA.** It is an
+   SX1262-only register write. "Meshtastic-verbatim" was NOT verbatim:
+   Meshtastic gates the call behind `board.use_rf_boost`, which rak4631
+   and tlora_t3s3_v1 do not set. Keep it off on both boards.
+3. **`setCodingRate(cr, true)` is the LR-FHSS interleave map.** The MVS
+   profile's `true` wrote reserved modulation code `05` into
+   SET_MODULATION_PARAMS on every startReceive → energy visible (RSSI
+   updates!) but the preamble detector never locks. Plain LoRa must use
+   `false` (codingRate = cr−4). Boot `begin()` uses the false path —
+   that's why *boot* params worked while every console/host reconfig
+   went silently deaf.
+4. **RadioLib 7.x `transmit(buf,len)` is fire-and-forget**; returning 0
+   does NOT prove DIO1/TxDone. Never treat it as air confirmation —
+   cross-check with the RawLog `TX st=` tap or a second receiver.
+
+**Verification tooling born here (keep using them):** unconditional wire
+probes `SM-CALL` (setModulationParams args), `FRF-CALL` (freq word —
+902.3 MHz must read `frf=3864cd00`), `SYNC-CALL` in the vendored
+RadioLib; the Go transport's `RawLog()` tap for `[BR]` lines; console
+`v` (RSSI + getFrequencyError) and `c` (CAD — preamble detection via
+BUSY only, separates "no RF" from "DIO1 dead"). **RSSI moving during
+peer TX proves the RF path; a frozen floor while the peer logs
+`Packet TX` means antenna/PA/deafness — ask someone to LOOK at the
+antenna before burning a day.** (The antennas were fine.)
+
+If the bridge app hangs before USB init (enumerates 239a:8029 then
+silent serial, no re-enumeration): that's a spin/printf in radio init
+starving TinyUSB — see docs/OTA-BLE.md "Firmware landmine"; the board is
+recoverable by reflashing via the `AdaDFU` BLE bootloader, no buttons.
