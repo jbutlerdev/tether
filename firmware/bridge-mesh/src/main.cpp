@@ -268,7 +268,11 @@ void loop() {
   // mcuboot finish the slot swap on the first boot (observed: stale
   // image despite "Device programmed"). Sending 'R' on CDC within the
   // first 2 s forces a clean second reset so the swap lands.
-  if (millis() < 2000) {
+  // Window widened 2s->60s: serial capture tools need an on-demand
+  // reset that lands while a reader is already attached (a 2s window
+  // races CDC enumeration and the boot log — the very evidence we
+  // chase — is emitted before any reader can attach).
+  if (millis() < 60000) {
     while (Serial.available() > 0 && Serial.read() == 'R') {
       Serial.println("[BR] R received -> system reset");
       Serial.flush();

@@ -75,12 +75,20 @@ uint8_t ToRadioLibCr(CodingRate cr) { return static_cast<uint8_t>(cr); }
 // register-level retune without the full begin() reload (see notes in
 // SetFrequency below). Subclass-with-using is the sanctioned C++ way;
 // it patches nothing inside RadioLib.
-class SX1262Tether : public SX1262 {
+// Base class = SX1261, NOT SX1262: the chip's version register at
+// 0x0320 reads "SX1261 V2D 2D02" on the wire (captured 2026-11-29) —
+// this board carries an SX1261 despite the RAK4631 bill of materials.
+// Driving it with the SX1262 class accepted the chip (RadioLib matches
+// the family string) but skipped the SX1261-specific bring-up
+// (output-power table, PA settings, calibrations): TX completed, RX
+// was stone deaf. Same silent-deaf signature as the rxg bug, one
+// layer deeper.
+class SX1262Tether : public SX1261 {
 public:
   uint8_t Status(){ return getStatus(); }
   int16_t ReadRegPub(uint16_t a, uint8_t* d, uint8_t n){ return readRegister(a, d, n); }
-  using SX1262::SX1262;  // inherit ctors
-  using SX1262::setFrequencyRaw;
+  using SX1261::SX1261;  // inherit ctors
+  using SX1261::setFrequencyRaw;
 };
 
 class RadioLibBackend : public RadioBackend {
@@ -88,9 +96,52 @@ public:
   RadioLibBackend(uint32_t pin_nss, uint32_t pin_reset, uint32_t pin_dio1,
                   uint32_t pin_busy, SPIClass &spi)
       : module_(pin_nss, pin_dio1, pin_reset, pin_busy, spi), radio_(&module_),
-        pin_busy_(static_cast<int8_t>(pin_busy)) {}
+        pin_busy_(static_cast<int8_t>(pin_busy)) {
+    // RAK4631 front-end: several board revisions (the -10W family and any
+    // unit built to the schema whose variant carries the commented
+    // SX126X_TXEN(39)/SX126X_RXEN(37) lines) gate the PA/RX path through
+    // an FEM enabled on those pins IN ADDITION to the chip-side DIO2
+    // switch. RadioLib only drives them when registered on the Module;
+    // unregistered they float, and the front-end silently disconnects the
+    // antenna — chip-level everything (TxDone, SetRx, params) stays
+    // "healthy" while the board is deaf and mute (observed 24h of it).
+    // On plain boards these pins are unwired, so driving them is a no-op.
+    module_.setRfSwitchPins(/*rxEn=*/37, /*txEn=*/39);
+  }
 
   void Configure(const Preset &preset) override {
+    // SX1261 PA ceiling is +14 dBm; begin()/setOutputPower hard-reject
+    // 20 (RADIOLIB_ERR_INVALID_OUTPUT_POWER = -13, observed). Clamp
+    // centrally so firmware defaults AND host kSetConfig can never
+    // brick bring-up. (Real 22 dBm comes from the FEM, not the chip.)
+    Preset clamped = preset;
+    if (clamped.tx_power_dbm > 14) clamped.tx_power_dbm = 14;
+    if (begun_) {
+      // RUNTIME reconfiguration (host kSetConfig): begin() must run
+      // EXACTLY ONCE per power cycle. A second begin() toggles the
+      // hard RST line and replays the packet-protocol/RAM-reload
+      // handshake while the RX state machine is live; the chip's
+      // command engine desyncs and every later SPI transaction fails
+      // (measured on hardware: spiR==rst==3991 failure storm, st=-2
+      // forever, ok frozen). The per-parameter setters are RadioLib
+      // WaitWhileBusy-guarded and safe on a live chip. Re-enter RX
+      // afterwards so the datarate change takes in receive mode.
+      int s_bw = radio_.setBandwidth((float)preset.bandwidth_hz / 1000.0f);
+      int s_sf = radio_.setSpreadingFactor((uint8_t)preset.spread_factor);
+      int s_cr = radio_.setCodingRate((uint8_t)preset.coding_rate, true);
+      int s_sy = radio_.setSyncWord((uint8_t)preset.sync_word);
+      int s_pw = radio_.setOutputPower(clamped.tx_power_dbm);
+      int s_fr = radio_.setFrequencyRaw(freq_mhz_);
+      // No explicit RX re-arm: the bridge re-invokes receive()
+      // every ~12 ms and that re-applies the new packet params.
+      int s_rx = RADIOLIB_ERR_NONE;
+      Serial.printf("[BR] reconfig sf=%d bw=%d cr=%d sync=%02x st=%d/%d/%d/%d/%d/%d/%d\n",
+                    (int)preset.spread_factor, (int)preset.bandwidth_hz,
+                    (int)preset.coding_rate, (int)preset.sync_word,
+                    s_bw, s_sf, s_cr, s_sy, s_pw, s_fr, s_rx);
+      preset_ = clamped;
+      return;
+    }
     // Raw SPI probe FIRST: SX1262 CHIP_VER at 0x0320 (SX1262 => 0x91).
     // 0x00/0xFF here means the bus itself is dead (pinmux/power),
     // anything else means SPI is alive and begin()'s -2 is a protocol
@@ -103,7 +154,7 @@ public:
       Serial.printf("[BR] SPI probe: ver=%02x status=%02x\n",
                     (unsigned)v, (unsigned)st);
     }
-    preset_ = preset;
+    preset_ = clamped;
     // Proven fix (2026-11-28): the nRF52840 SPIM peripheral is not
     // actually driving SCK/MOSI/MISO on the very first RadioLib
     // transaction after boot — the SX1262 never hears a single clock,
@@ -181,7 +232,13 @@ public:
       // no setCRC call (RadioLib defaults CRC ON in begin).
       int16_t r2 = radio_.setCurrentLimit(0.14f);
       int16_t r1 = radio_.setDio2AsRfSwitch(true);
-      int16_t r3 = radio_.setRxBoostedGainMode(true);
+      // NOT verbatim-Meshtastic after all: Meshtastic GATES this behind
+      // board.use_rf_boost, which rak4631 does not set. Worse, our
+      // silicon is SX1261 (wire truth: 0x0320 = "SX1261 V2D 2D02"),
+      // where this SX1262-only register write kills the RX LNA — TX
+      // completes fine, RX is permanently deaf, every status byte
+      // otherwise healthy. Caused 24h of mutual silence on both boards.
+      int16_t r3 = RADIOLIB_ERR_NONE; // radio_.setRxBoostedGainMode(true)
       int16_t r4 = module_.SPIsetRegValue(0x8B5, 0x01, 0, 0);
       int16_t r5 = RADIOLIB_ERR_NONE; // setCRC: RadioLib defaults CRC ON
       Serial.printf("[BR] rfsw=%d ocp=%d rxg=%d reg8b5=%d crc=%d\n",
@@ -194,6 +251,8 @@ public:
     int16_t tst = RADIOLIB_ERR_NONE; g_tcxo_st = tst;
     Serial.printf("[BR] tcxo st=%d\n", (int)tst);
     g_radio_ready = true;  // Step() may now touch the radio
+    begun_ = true;         // begin() is once-per-power-cycle; later
+                           // Configure() calls take the safe setter path
     // RAK4631: the SX1262 TCXO is powered through DIO3 at 1.8 V
     // (meshtastic's RAK4631 variant.h: SX126X_DIO3_TCXO_VOLTAGE 1.8).
     // begin(ConfigLoRa_t) leaves tcxoVoltage at the class default
@@ -270,11 +329,10 @@ public:
         SPI.end(); SPI.begin(); delay(2);
         int16_t post = radio_.ReadRegPub(0x0320, v4, 4);
         if (post != RADIOLIB_ERR_NONE || v4[0] != 'S') {
-          // Rail re-assert + hard reset (power-ownership hypothesis:
-          // something re-claims pins 34/37 after boot).
-          pinMode(34, OUTPUT); digitalWrite(34, HIGH);
-          pinMode(37, OUTPUT); digitalWrite(37, HIGH);
-          delay(5);
+          // Hard reset only. NOTE: pins 34/37 were previously force-driven
+          // HIGH here as a "rail re-assert"; 37 is the FEM RXEN, and
+          // static-driving it fights RadioLib's per-direction
+          // setRfSwitchState() — removed. The reset pulse alone is safe.
           pinMode(38, OUTPUT);
           digitalWrite(38, LOW); delayMicroseconds(300);
           digitalWrite(38, HIGH); delay(10);
@@ -317,6 +375,7 @@ private:
   SX1262Tether radio_;
   int8_t pin_busy_;
   Preset preset_{};
+  bool begun_ = false;     // full begin() done this power cycle?
   float freq_mhz_ = 902.3f; // US915 ch 0; matches Channel::FromIndex(0)
 };
 
