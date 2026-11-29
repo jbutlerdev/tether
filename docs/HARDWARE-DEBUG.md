@@ -1,0 +1,119 @@
+# Bridge / MVS hardware debug runbook
+
+Validated on real hardware 2026-11-28 (RAK4631 bridge + LilyGO T3-S3 MVS
+handheld — note: the firmware project is named `tether-m5` but the physical
+handheld is a **T3-S3 MVS**, not a ThinkNode M5; radio pins match
+`variants/esp32s3/tlora_t3s3_v1` exactly: SCK 5 / MISO 3 / MOSI 6 / CS 7 /
+RST 8 / DIO1 33 / BUSY 34).
+
+Board-proven binaries + capture manifest: `~/tether-artifacts/MANIFEST.txt`.
+
+## The five traps that cost the most time
+
+1. **Touching the radio before `Configure()` finishes kills the SX1262.**
+   The deferred-init pattern must gate *every* radio call — the serial
+   link's RX pump (`ReceiveBlocking`) and the `kAck → Transmit` path both
+   fired on an unconfigured chip for the first seconds of every boot.
+   ~300 premature SPI transactions leave the chip in a state where
+   `begin()` returns 0 but every later command dies with
+   `RADIOLIB_ERR_SPI_CMD_FAILED (-2)` forever (MISO reads 0xFF, physical
+   BUSY low, SPI re-init and chip reset pulses do NOT recover it — only a
+   power cycle does). Guard: `g_radio_ready` (serial_link.cpp, C linkage,
+   cleared in `setup()`, set at the end of `Configure`).
+
+2. **Both boards route the antenna through DIO2 as the RF switch.**
+   Meshtastic's authoritative variants define `SX126X_DIO2_AS_RF_SWITCH`
+   for rak4631 AND tlora_t3s3_v1, plus `SX126X_DIO3_TCXO_VOLTAGE 1.8`.
+   Without `setDio2AsRfSwitch(true)` the chip transmits into its internal
+   RX path: TX_DONE fires, everything looks healthy, **nothing radiates**.
+   Also: use Meshtastic's command ORDER — `setCurrentLimit(0.14)` BEFORE
+   `setDio2AsRfSwitch(true)`, `setRxBoostedGainMode(true)`, then the
+   `0x8B5` RX patch. TCXO voltage must be passed to `begin()` (1.8) and
+   never re-applied afterwards.
+
+3. **The polling loop needs a real RX dwell.** `ReceiveBlocking(1)`
+   (1 ms per ~10 ms loop) = 10% duty; SF11 packets (~1.5–2.5 s ToA) never
+   land. 8 ms dwell ≈ 80%. Symmetrically, the bridge polls `receive(100 ms)`
+   with a 20 ms pacing delay — without pacing, a failing SetRx re-issues at
+   ~8 kHz and confuses the chip's busy state machine.
+
+4. **The MCUboot swap is lazy; verify the flash landed.** After
+   `adafruit-nrfutil dfu serial` reports "Device programmed", the new slot
+   may not be swapped in until a *clean* reset; the board can keep running
+   the old app indefinitely (observed: stale images poisoning an entire
+   debug session). The flasher must (a) spam `'R'` over CDC for several
+   seconds after `APP-UP` (the app's boot window for the reset hook is
+   `millis()<2000`, and enumeration timing drifts), and (b) **verify the
+   `__TIME__` stamp in the `alive` line** before believing any result.
+
+5. **Stale USB OUT buffers replay into the next boot.** Frames written by
+   the host (e.g. tether-sendtext) can linger in the kernel's USB stack and
+   are dumped into the app's CDC RX ring on the *next* enumeration —
+   pre-init `kAck` frames → a TX storm against a chip that hasn't run
+   `SetPacketType` yet. Symptom: `Timeout in 100 ms` bursts from firmware
+   t≈0.4 s. Mitigation: close all serial handles before flashing; attach a
+   draining reader as early as possible; drop serial frames until
+   `g_radio_ready`.
+
+## Firmware ground rules (do not regress)
+
+- `g_radio_ready` gates ALL radio use until `Configure()` completes.
+- Post-begin sequence order/args as in `lora_radiolib.cpp` (Meshtastic
+  verbatim). Do not stub or reorder it; it was validated on hardware.
+- S140 softdevice owns WDT0 — use the TIMER1 software watchdog only.
+- Adafruit core `available()` is a lie: never `Stream::read()` without
+  `available() > 0`; never `readBytes()` (blocks for a full chunk).
+- Host tests: `g_radio_ready` defaults true (mock backend needs no
+  bring-up) — `pio test -e native` in `firmware/bridge` must stay green.
+
+## Meshtastic-vs-tether air compatibility (important)
+
+Stock Meshtastic US LONG_FAST is **SF11 / BW 250 kHz / CR 4/5 / sync 0x2B /
+preamble 16 / freq 902.125 + ch·0.25 MHz** (ch = hash of channel name, or
+pinned via `--set lora.channel_num N` → (N-1)).
+Tether defaults are **SF11 / BW 125 / CR 4/8 / sync 0xF3 / 902.30 MHz**.
+The two stacks are **not air-compatible on any parameter set by default** —
+"worked with Meshtastic" never implies tether E2E works, and debugging must
+compare like-for-like. To use a Meshtastic node as an RF ground truth
+against the MVS: console `'m'` on the MVS switches it to Meshtastic params
+(SF11/BW250/CR45/0x2B @ 902.125), and pin the meshtastic node with
+`meshtastic --port /dev/ttyACMx --set lora.channel_num 1`.
+Console `'d'` restores tether params.
+
+## Flash + observe cheat-sheet
+
+```bash
+# flash bridge (spams R for swap):
+printf 'exec bash /tmp/ab-flash.sh <zip>\n' | newgrp uucp
+# (board-proven reference build + stamp check: see MANIFEST.txt)
+
+# serial peek (30 s window, filters SPI spam):
+printf 'exec /tmp/esp/bin/python /tmp/lwatch.py /dev/ttyACM1 30\n' | newgrp uucp
+
+# healthy boot signature (bridge):
+#   [BR] begin st=0 f=902.30 sf=11 cr=8 bw=125 sync=f3
+#   [BR] alive <stamp> begin=0 calls=… hits=… st=-5/-6 … spiR=0 ok=… rst=0 … nrssi≈-116
+#   st=-5/-6 with ok=all == HEALTHY RX idle. st=-2 or rising spiR == chip dying.
+
+# tether burst TX (SF11 ToA ≈ 2 s — wait must exceed it):
+/tmp/tether-sendtext -text 'HELLO' -count 6 -gap 3s -wait 8s
+
+# MVS console hooks (write chars to /dev/ttyACM0):
+#   t/p = PTT press (auto-release), r = release,
+#   m = shadow meshtastic params, d = tether defaults
+# Healthy uplink signature: "PTT: recording started" → "PTT: released, N
+# bytes -> radio queue" → "RADIOOP: TX call#1".
+# PTT self-recovers from a wedged radio session (Ptt::Reset on inject).
+```
+
+## Recovery states
+
+- `239a:8029` = app running · `239a:002a` = serial DFU (bootloader) ·
+  `239a:0029` = UF2 MSC drive.
+- A racing flash (two openers of the port around DFU entry) can wedge the
+  bootloader at `002a` with an unresponsive DFU protocol; **physical
+  double-tap reset → MSC → copy the vanilla UF2** is the only recovery
+  (`/tmp/race-copy3.sh` pattern; vanilla at
+  `~/tether-artifacts/vanilla-meshtastic/firmware-rak4631-*.uf2`).
+- Never run tetherd and tether-sendtext concurrently: both claim the bridge
+  serial port.
