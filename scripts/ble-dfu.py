@@ -60,13 +60,27 @@ def load_package(path):
 
 
 async def find(prefixes=("Meshtastic", "AdaDFU", "DfuTarg")):
+    # SAFETY (2026-11-29): the prefix fallback once matched the lab's
+    # stock-Meshtastic ThinkNode oracle (Meshtastic_a42c) when the bridge
+    # wasn't advertising — a DFU client must NEVER flash "whichever
+    # Meshtastic node happens to be visible". Allowlist: our bridge's
+    # known address, its advertised name suffix, or a DFU bootloader
+    # (only the bridge is ever put in DFU mode).
     dev = await BleakScanner.find_device_by_address(APP_ADDR, timeout=8.0)
     if dev:
         return dev
     devs = await BleakScanner.discover(timeout=12.0)
     cands = [d for d in devs if (d.name or "").startswith(prefixes)]
     print("scan names:", [d.name for d in cands], flush=True)
-    return cands[0] if cands else None
+    for d in cands:
+        n = d.name or ""
+        if "7f37" in n.lower() or n.startswith(("AdaDFU", "DfuTarg")):
+            return d
+    if cands:
+        print("REFUSING non-bridge candidates (pass the bridge by name "
+              "suffix _7f37 or wake it; set APP_ADDR if the board moved)",
+              flush=True)
+    return None
 
 
 def resolve(c):

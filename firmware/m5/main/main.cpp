@@ -14,6 +14,7 @@
 // is not compiled in the host build.
 
 #include "esp_log.h"
+#include <cstring>
 #include <cstdio>
 #include <cstdint>
 #include "esp_task_wdt.h"
@@ -77,6 +78,7 @@ tether::m5::LoraRadio *g_radio = nullptr;
 tether::m5::RadioTask *g_radio_task = nullptr;
 tether::m5::AudioCapture *g_capture = nullptr;
 tether::m5::Ptt *g_ptt = nullptr;
+static volatile uint32_t g_cmd_release_at = 0;
 tether::m5::Ssd1306 *g_display = nullptr;
 tether::m5::I2SAmp *g_amp = nullptr;
 
@@ -146,12 +148,26 @@ void OnPttStateChange(tether::m5::PttState old_s, tether::m5::PttState new_s) {
         if (a > peak) peak = a;
       }
       const uint32_t rms = n16 ? (uint32_t)__builtin_sqrt((double)(acc / (n16 ? n16 : 1))) : 0;
+      {
+        char rb[16][8];
+        int rn = (int)(n16 < 16 ? n16 : 16);
+        for (int i = 0; i < rn; ++i)
+          snprintf(rb[i], 8, "%d,", (int)pcm[i]);
+        std::string rs;
+        for (int i = 0; i < rn; ++i) rs += rb[i];
+        ESP_LOGI(kTag, "MIC RAW: %s", rs.c_str());
+      }
       ESP_LOGI(kTag, "MIC PROBE: samples=%u rms=%u peak=%d (%s)",
                (unsigned)n16, (unsigned)rms, (int)peak,
                (peak > 500) ? "SIGNAL" : (peak > 60 ? "LOW" : "SILENT"));
     }
     ESP_LOGI(kTag, "PTT: released, %u bytes -> radio queue",
              (unsigned)payload.size());
+    if (g_capture) {
+      ESP_LOGI(kTag, "CAPSTAT: enc=%u dropped=%u",
+               (unsigned)g_capture->FramesEncoded(),
+               (unsigned)g_capture->FramesDropped());
+    }
     if (g_radio_task && !payload.empty()) {
       g_radio_task->Enqueue(kDefaultConvID, std::move(payload));
     }
@@ -242,12 +258,30 @@ void OnIncomingPacket(const tether::m5::IncomingPacket &pkt) {
     }
     break;
   }
-  case tether::m5::MsgType::kUiUpdate:
+  case tether::m5::MsgType::kUiUpdate: {
+    // Remote test/ops trigger: a UI_UPDATE whose payload begins
+    // "CMD:" is a console command delivered over the air (the USB
+    // CDC console drains ~1 char/4 s under load, which makes
+    // scripted PTT unreliable; the downlink is the reliable path).
+    // "CMD:PTT" = press + auto-release after 1.2 s (same as 't').
+    if (pkt.payload.size() >= 4 && memcmp(pkt.payload.data(), "CMD:", 4) == 0) {
+      std::string cmd(pkt.payload.begin() + 4, pkt.payload.begin() +
+                      std::min<size_t>(pkt.payload.size(), 24));
+      ESP_LOGI(kTag, "CMD: received [%s]", cmd.c_str());
+      if (cmd.rfind("PTT", 0) == 0 && g_ptt) {
+        if (g_ptt->State() != tether::m5::PttState::kIdle) g_ptt->Reset();
+        g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kPress});
+        g_cmd_release_at = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) + 4000;
+      }
+      break;
+    }
     // UI_UPDATE - the conv_manager would handle this. For v1 we
     // just log it; full conv DB wiring is below.
     ESP_LOGI(kTag, "UI_UPDATE received (conv %02x%02x)",
              pkt.header.conversation_id[0], pkt.header.conversation_id[1]);
     break;
+    }
+
   default:
     break;
   }
@@ -449,6 +483,13 @@ extern "C" void app_main(void) {
   //   'p'/'r' = manual press / release injection
   uint32_t inject_release_at = 0;
   for (;;) {
+    if (g_cmd_release_at &&
+        (int32_t)((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) -
+                  g_cmd_release_at) >= 0) {
+      g_cmd_release_at = 0;
+      if (g_ptt) g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kRelease});
+      ESP_LOGI(kTag, "CMD: PTT auto-release");
+    }
     const int c = getchar();
     if (c == 't' || c == 'p' || c == 'P') {
       ESP_LOGI(kTag, "INJECT: PTT press%s (state=%d)", (c == 't') ? " (auto-release 1.2s)" : "",
@@ -503,6 +544,16 @@ extern "C" void app_main(void) {
                    (double)g_radio->Rssi());
           vTaskDelay(pdMS_TO_TICKS(200));
         }
+      }
+    } else if (c == 'a' || c == 'A') {
+      // Host-side ACK loopback: pretend every unacked chunk of the
+      // in-flight TX message was ACKED (the bridge hears our chunks
+      // and tetherd acks over USB; only the ACK-over-air hop is
+      // broken, so simulate it to exercise the full message lifecycle
+      // while that path is debugged).
+      if (g_radio_task) {
+        g_radio_task->TestAckAll();
+        ESP_LOGI(kTag, "INJECT: ack-all (chunk advance)");
       }
     } else if (c == 'v' || c == 'V') {
       // Live RSSI samples: peer TX present => floor jumps ~30+ dB even

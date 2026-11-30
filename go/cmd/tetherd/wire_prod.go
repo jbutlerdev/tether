@@ -28,12 +28,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/jbutlerdev/tether/go/internal/codec"
 	"github.com/jbutlerdev/tether/go/internal/conv"
 	"github.com/jbutlerdev/tether/go/internal/forge"
 	"github.com/jbutlerdev/tether/go/internal/radio"
 	"github.com/jbutlerdev/tether/go/internal/serial"
+	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 	"github.com/jbutlerdev/tether/go/internal/stt"
 	"github.com/jbutlerdev/tether/go/internal/tts"
 	"github.com/jbutlerdev/tether/go/internal/webui"
@@ -55,6 +57,10 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	// Surfaced on the console bridge card so a loopback fallback
 	// can never masquerade as a connected board.
 	var bridgeErr string
+	// sendRaw dispatches a raw-payload UI_UPDATE over the live
+	// transport (POST /api/cmd -> CMD: hooks on the M5). Remains
+	// nil on the loopback fallback (endpoint reports unavailable).
+	var sendRaw func(env *protocolpb.Envelope) error
 	port, err := serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud)
 	if err != nil {
 		logger.Warn("tetherd: serial port open failed, using loopback", "err", err, "port", cfg.Serial.Port)
@@ -69,6 +75,21 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 				logger.Info("bridge", "log", line)
 			},
 		})
+		go func(tr *serial.Transport) {
+			// TEMP DEBUG (bridge-ACK hunt)
+			for range time.Tick(6 * time.Second) {
+				raw := tr.RawLog()
+				if len(raw) > 900 {
+					raw = raw[len(raw)-900:]
+				}
+				logger.Info("bridge-raw", "dump", string(raw))
+			}
+		}(transport)
+		sendRaw = func(env *protocolpb.Envelope) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return transport.Send(ctx, env)
+		}
 		if err := transport.Init(context.Background(), defaultPreset()); err != nil {
 			logger.Warn("tetherd: serial transport init failed, using loopback", "err", err)
 			bridgeErr = fmt.Sprintf("serial %s: transport init: %v", cfg.Serial.Port, err)
@@ -105,7 +126,44 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 			sttHealth = cfg.Voice.STTURL
 		}
 		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth,
-			BridgeError: bridgeErr, TilesDir: cfg.Web.TilesDir}
+			BridgeError: bridgeErr, TilesDir: cfg.Web.TilesDir,
+			SendCommand: func(text string) error {
+				if sendRaw == nil {
+					return fmt.Errorf("bridge unavailable")
+				}
+				// Raw-payload UI_UPDATE: the M5's CMD: hook
+				// interprets the literal text (e.g. "CMD:PTT").
+				env := &protocolpb.Envelope{
+					ProtocolVersion: 1,
+					TargetId:        &protocolpb.NodeId{Value: 0xFFFF},
+					SenderId:        &protocolpb.NodeId{Value: 0x0002},
+					ConversationId:  []byte("tethercmd0000000"),
+					MessageId:       uint32(time.Now().UnixNano() & 0xFFFFFFFF),
+					SeqNum:          0,
+					TotalSeqs:       1,
+					MsgType:         protocolpb.MsgType_MSG_TYPE_UI_UPDATE,
+					Payload:         []byte(text),
+				}
+				// The handheld's RX window is contended (it is
+				// usually mid-PTT-session TX when a command
+				// arrives), so a single copy of a 41-byte frame
+				// is lost roughly half the time. Three copies
+				// ~1.2 s apart land in independent radio windows;
+				// the M5's CMD: hook is idempotent per second
+				// (a repeat within the PTT's own auto-release
+				// window is ignored by the state machine).
+				var err error
+				for i := 0; i < 3; i++ {
+					if i > 0 {
+						time.Sleep(1200 * time.Millisecond)
+					}
+					err = sendRaw(env)
+					if err != nil {
+						break
+					}
+				}
+				return err
+			}}
 		for _, n := range cfg.Web.Nodes {
 			kind := n.Kind
 			if kind == "" {

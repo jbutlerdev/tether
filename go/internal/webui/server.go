@@ -16,6 +16,8 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -61,6 +63,14 @@ type Config struct {
 	// tab); see Node. Copied into the bus at construction so the
 	// /api/state snapshot carries them.
 	Nodes []Node
+
+	// SendCommand, when set, enables POST /api/cmd: the body
+	// (<= 24 bytes) is dispatched verbatim over the radio as a
+	// raw-payload UI_UPDATE. The M5 treats payloads beginning
+	// "CMD:" as over-the-air console commands (e.g. "CMD:PTT" =
+	// press + auto-release) — a reliable remote trigger that does
+	// not depend on the physically slow USB-CDC console input.
+	SendCommand func(text string) error
 
 	// TilesDir is an on-disk OSM tile cache (z/x/y.png layout) served
 	// at /tiles/ for fully-offline map rendering. The tiles are
@@ -142,6 +152,7 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", s.handleState)
+	mux.HandleFunc("POST /api/cmd", s.handleCmd)
 	mux.HandleFunc("GET /vendor/", s.handleVendor)
 	if s.cfg.TilesDir != "" {
 		mux.HandleFunc("GET /tiles/", s.handleTile)
@@ -261,4 +272,28 @@ func (s *Server) sttState(ctx context.Context) STTState {
 	}
 	s.sttCache = st
 	return st
+}
+
+// handleCmd dispatches a raw CMD: downlink (see Config.SendCommand).
+func (s *Server) handleCmd(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.SendCommand == nil {
+		http.Error(w, "cmd disabled", http.StatusNotImplemented)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 32))
+	if err != nil {
+		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		http.Error(w, "empty command", http.StatusBadRequest)
+		return
+	}
+	if err := s.cfg.SendCommand(text); err != nil {
+		http.Error(w, "send: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	s.logger.Info("webui: cmd dispatched", "cmd", text)
+	fmt.Fprintf(w, "ok: %s\n", text)
 }

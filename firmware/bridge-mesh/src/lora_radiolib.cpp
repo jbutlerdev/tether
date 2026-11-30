@@ -87,6 +87,15 @@ class SX1262Tether : public SX1261 {
 public:
   uint8_t Status(){ return getStatus(); }
   int16_t ReadRegPub(uint16_t a, uint8_t* d, uint8_t n){ return readRegister(a, d, n); }
+  // clearIrqStatus is protected; expose it. Send() must clear latched
+  // IRQs BEFORE transmit: RadioLib's transmit() poll loop
+  // `while(!digitalRead(IRQ))` exits INSTANTLY when DIO1 is stuck HIGH
+  // from a previous RX-packet latch (continuous-RX deliveries leave it
+  // set until readData). The transmit then "completes" with
+  // RADIOLIB_ERR_NONE without ever keying the PA — the silent
+  // "TX st=0 but nothing on air" failure that blackholed every
+  // tetherd-relayed ACK after the bridge's first delivered RX.
+  int16_t ClearIrqPub(){ return clearIrqStatus(); }
   using SX1261::SX1261;  // inherit ctors
   using SX1261::setFrequencyRaw;
 };
@@ -96,17 +105,21 @@ public:
   RadioLibBackend(uint32_t pin_nss, uint32_t pin_reset, uint32_t pin_dio1,
                   uint32_t pin_busy, SPIClass &spi)
       : module_(pin_nss, pin_dio1, pin_reset, pin_busy, spi), radio_(&module_),
-        pin_busy_(static_cast<int8_t>(pin_busy)) {
-    // RAK4631 front-end: several board revisions (the -10W family and any
-    // unit built to the schema whose variant carries the commented
-    // SX126X_TXEN(39)/SX126X_RXEN(37) lines) gate the PA/RX path through
-    // an FEM enabled on those pins IN ADDITION to the chip-side DIO2
-    // switch. RadioLib only drives them when registered on the Module;
-    // unregistered they float, and the front-end silently disconnects the
-    // antenna — chip-level everything (TxDone, SetRx, params) stays
-    // "healthy" while the board is deaf and mute (observed 24h of it).
-    // On plain boards these pins are unwired, so driving them is a no-op.
-    module_.setRfSwitchPins(/*rxEn=*/37, /*txEn=*/39);
+        pin_busy_(static_cast<int8_t>(pin_busy)),
+        pin_dio1_(pin_dio1) {
+    // RAK4631 front-end: Meshtastic's canonical rak4631 variant ships
+    //   // #define SX126X_TXEN (39)
+    //   // #define SX126X_RXEN (37)
+    //   #define SX126X_DIO2_AS_RF_SWITCH
+    // i.e. the FEM is controlled ENTIRELY by the chip's DIO2 RF-switch
+    // output; 37/39 are not driven — and Meshtastic's own variant header
+    // warns "GPIO 39/TXEN MAY NOT BE DEFINED FOR SUCCESSFUL OPERATION OF
+    // THE SX1262". Registering them here flips RadioLib into its
+    // software RF-switch path and the front-end mutes TX: TxDone fires,
+    // st=0 is returned, but nothing reaches the antenna (MVS never heard
+    // a single bridge frame; only ever MVS->bridge hits). Unregistered
+    // + setDio2AsRfSwitch(true) below is the field-proven config.
+    // module_.setRfSwitchPins(/*rxEn=*/37, /*txEn=*/39);
   }
 
   void Configure(const Preset &preset) override {
@@ -289,6 +302,11 @@ public:
     // into a contiguous buffer because the API takes uint8_t* (non-
     // const) and span<const uint8_t> is read-only.
     std::vector<uint8_t> buf(packet.begin(), packet.end());
+    // A latched-high DIO1 fakes immediate TxDone (see ClearIrqPub).
+    if (digitalRead(pin_dio1_) == HIGH) {
+      radio_.clearIrq(RADIOLIB_SX126X_IRQ_ALL);
+      Serial.printf("[BR] TX pre-clear dio1\\n");
+    }
     int16_t st = radio_.transmit(buf.data(), buf.size());
     Serial.printf("[BR] TX st=%d len=%u sf=%d bw=%d freq=%.1f\n", (int)st,
                   (unsigned)buf.size(), (int)preset_.spread_factor,
@@ -308,51 +326,69 @@ public:
     return std::vector<uint8_t>(buf, buf + len);
   }
   std::optional<std::vector<uint8_t>> Receive(uint32_t timeout_ms) override {
-    // RadioLib receive uses a fixed-size buffer; 256 bytes matches
-    // our kMaxFrameSize from frame.h. The current API takes
-    // (data, len, timeout); the previous overload with an irq flag
-    // is gone.
-    uint8_t buf[256];
+    // CONTINUOUS RX (the preamble-lock fix — same as MVS lora_sx1262).
+    // The old per-call receive(buf,len,timeout_ms) re-issued SetRx every
+    // pump iteration; each SetRx resets the preamble correlator, and at
+    // SF11/250 a 16-symbol preamble is ~131 ms — so the bridge could
+    // NEVER lock a packet (hits=0 with healthy status bytes). Arm once
+    // with infinite timeout, gate on DIO1 (high while a masked IRQ is
+    // pending), readData at the packet boundary, re-arm there only.
+    (void)timeout_ms;
     g_rx_calls++;
-    // Pacing: Step() runs ~8k Hz (no delay in loop), so a failing or
-    // timing-out SetRx was being re-issued ~50 us later — the chip was
-    // still BUSY from the previous command and every call died with
-    // -2 instantly. Let BUSY clear before re-arming the receiver.
-    if (g_rx_last_st != 999) delay(20);
-    // Self-healing SPI probe: raw chip-version read (worked once right
-    // after begin on the retry build). If it fails, re-init SPI and
-    // retry; g_ver_alive counts recoveries to prove the mechanism.
-    {
-      uint8_t v4[4] = {0,0,0,0};
-      const int16_t pre = radio_.ReadRegPub(0x0320, v4, 4);
-      if (pre != RADIOLIB_ERR_NONE || v4[0] != 'S') {
-        SPI.end(); SPI.begin(); delay(2);
-        int16_t post = radio_.ReadRegPub(0x0320, v4, 4);
-        if (post != RADIOLIB_ERR_NONE || v4[0] != 'S') {
-          // Hard reset only. NOTE: pins 34/37 were previously force-driven
-          // HIGH here as a "rail re-assert"; 37 is the FEM RXEN, and
-          // static-driving it fights RadioLib's per-direction
-          // setRfSwitchState() — removed. The reset pulse alone is safe.
-          pinMode(38, OUTPUT);
-          digitalWrite(38, LOW); delayMicroseconds(300);
-          digitalWrite(38, HIGH); delay(10);
-          post = radio_.ReadRegPub(0x0320, v4, 4);
-          g_rst_pulses++;
+    if (!rx_armed_) {
+      // Self-healing SPI probe — runs ONLY between RX windows (never
+      // mid-preamble: raw register reads while the correlator is live
+      // invite glitches).
+      {
+        uint8_t v4[4] = {0,0,0,0};
+        const int16_t pre = radio_.ReadRegPub(0x0320, v4, 4);
+        if (pre != RADIOLIB_ERR_NONE || v4[0] != 'S') {
+          SPI.end(); SPI.begin(); delay(2);
+          int16_t post = radio_.ReadRegPub(0x0320, v4, 4);
+          if (post != RADIOLIB_ERR_NONE || v4[0] != 'S') {
+            // Hard reset only. NOTE: pins 34/37 were previously force-driven
+            // HIGH here as a "rail re-assert"; 37 is the FEM RXEN, and
+            // static-driving it fights RadioLib's per-direction
+            // setRfSwitchState() — removed. The reset pulse alone is safe.
+            pinMode(38, OUTPUT);
+            digitalWrite(38, LOW); delayMicroseconds(300);
+            digitalWrite(38, HIGH); delay(10);
+            post = radio_.ReadRegPub(0x0320, v4, 4);
+            g_rst_pulses++;
+          }
+          g_spi_reinit++;
+          g_spi_post_st = (int16_t)post;
+          g_spi_post_v0 = v4[0];
+        } else {
+          g_spi_ok++;
         }
-        g_spi_reinit++;
-        g_spi_post_st = (int16_t)post;
-        g_spi_post_v0 = v4[0];
-      } else {
-        g_spi_ok++;
       }
+      int16_t s = radio_.startReceive(); // RX_TIMEOUT_INF, DIO1 on complete
+      g_rx_last_st = (int16_t)s;
+      if (s != RADIOLIB_ERR_NONE) {
+        delay(5);
+        return std::nullopt;
+      }
+      rx_armed_ = true;
+      arm_ms_ = millis();
+      return std::nullopt;
     }
-    const int state = radio_.receive(buf, sizeof(buf), timeout_ms);
+    if (digitalRead(pin_dio1_) == LOW) {
+      if ((uint32_t)(millis() - arm_ms_) > 30000) {
+        rx_armed_ = false; // watchdog: DIO1 never fired
+      }
+      if (g_rx_calls % 200 == 7) { g_noise_rssi = radio_.getRSSI(); }
+      return std::nullopt;
+    }
+    uint8_t buf[256];
+    const size_t len = radio_.getPacketLength(false); // MUST precede readData
+    const int state = radio_.readData(
+        buf, (len > 0 && len <= sizeof(buf)) ? len : sizeof(buf));
+    rx_armed_ = false; // re-arm at the packet boundary
     g_rx_last_st = (int16_t)state;
-    if (g_rx_calls % 200 == 7) { g_noise_rssi = radio_.getRSSI(); }
     if (state != RADIOLIB_ERR_NONE) {
       return std::nullopt;
     }
-    const size_t len = radio_.getPacketLength(false);
     if (len == 0 || len > sizeof(buf)) {
       return std::nullopt;
     }
@@ -374,6 +410,9 @@ private:
   Module module_;
   SX1262Tether radio_;
   int8_t pin_busy_;
+  uint32_t pin_dio1_;
+  bool rx_armed_ = false;   // continuous RX armed (startReceive issued)
+  uint32_t arm_ms_ = 0;     // arming timestamp for the 30 s watchdog
   Preset preset_{};
   bool begun_ = false;     // full begin() done this power cycle?
   float freq_mhz_ = 902.3f; // US915 ch 0; matches Channel::FromIndex(0)

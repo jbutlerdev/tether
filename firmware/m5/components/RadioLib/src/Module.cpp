@@ -481,6 +481,13 @@ void Module::waitForMicroseconds(RadioLibTime_t start, RadioLibTime_t len) {
   #else
    while(this->hal->micros() - start < len) {
     this->hal->yield();
+    // taskYIELD() alone never schedules IDLE0 from a high-priority
+    // radio task -> task_wdt starvation storm (observed on ESP32-S3:
+    // "CPU 0: radio_task" with IDLE0 unreset). Anything beyond a few
+    // ms must actually block so IDLE can run and reset the WDT.
+    if(len > 2000) {
+      this->hal->delay(1);
+    }
   }
   #endif
 }

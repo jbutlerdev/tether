@@ -33,6 +33,8 @@
 #include <RadioLib.h>
 
 #include "esp_log.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
 #include "spi_bus.h"
 
 #include "board.h"
@@ -62,6 +64,22 @@ constexpr int8_t kPinSx1262Mosi =
 // the first begin() until SetChannel lands.
 constexpr float kDefaultFreqMhz = 902.3f;
 
+// Expose the protected clearIrqStatus(): Send() must drop any
+// latched IRQ before transmit(). RadioLib's transmit() poll loop
+// `while(!digitalRead(IRQ))` exits INSTANTLY when DIO1 is stuck HIGH
+// from a delivered RX packet (continuous RX leaves it latched until
+// readData), "completing" with ERR_NONE without keying the PA — the
+// fake-TxDone that silently killed MVS TX after ~10 min of uptime
+// (every frame "sent", none ever on air). Same bug + fix as the
+// bridge's ClearIrqPub.
+class SX1261Tether : public SX1261 {
+ public:
+  using SX1261::SX1261;
+  int16_t ClearIrqPub() { return clearIrqStatus(); }
+  uint8_t StatusPub() { return getStatus(); }
+  uint16_t IrqFlagsPub() { return getIrqFlags(); }
+};
+
 class RadioLibBackend : public RadioBackend {
 public:
   // The module is constructed on first use; the SPI bus mutex is taken
@@ -77,7 +95,7 @@ public:
 // SX1262 class brings the chip up deaf (skipped 1261 power table /
 // calibrations). If the chip is a true 1262, begin() returns -2 and
 // the boot log says so loudly — revert both lines.
-        module_(new SX1261(new Module(hal_.get(),
+        module_(new SX1261Tether(new Module(hal_.get(),
                                       /*cs=*/kPinSx1262Cs,
                                       /*irq=*/kPinSx1262Irq,
                                       /*rst=*/kPinSx1262Reset,
@@ -106,6 +124,7 @@ module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
       int16_t e4 = module_->setSyncWord(static_cast<uint8_t>(preset.sync_word));
       int16_t e5 = module_->setOutputPower(preset.tx_power_dbm);
       int16_t e6 = module_->setFrequency(freq_mhz_);
+      rx_armed_ = false; // setters push the chip to STBY; re-arm RX
       ESP_LOGI("tether.lora",
                "reconfig sf=%d bw=%d cr=%d sync=%02x st=%d/%d/%d/%d/%d/%d",
                (int)preset.spread_factor, (int)preset.bandwidth_hz,
@@ -168,6 +187,17 @@ module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
   }
 
   void Send(std::span<const uint8_t> packet) override {
+    // Any mode change (TX) ends the continuous RX window; the next
+    // Receive() re-arms.
+    rx_armed_ = false;
+    // Clear any latched IRQ first: a stuck-high DIO1 (left by a
+    // delivered RX packet) makes transmit()'s poll loop exit
+    // immediately — fake success, nothing on air (observed: MVS TX
+    // went permanently deaf after ~10 min uptime while every
+    // transmit() returned ERR_NONE).
+    if (gpio_get_level(static_cast<gpio_num_t>(kPinSx1262Irq)) == 1) {
+      module_->clearIrq(RADIOLIB_SX126X_IRQ_ALL);
+    }
     // RadioLib v7 transmit is (const uint8_t*, size_t, addr=0) — the
     // payload can be passed straight from the span.
     int16_t err =
@@ -177,13 +207,56 @@ module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
     }
   }
 
-  std::optional<std::vector<uint8_t>> Receive(uint32_t timeout_ms) override {
+  // CONTINUOUS RX (the preamble-lock fix).
+  //
+  // The old per-call receive(buf,len,timeout_ms) restarted SetRx every
+  // pump iteration (~24 ms at SF11/250). At SF11/250 a 16-symbol
+  // preamble is ~131 ms; every restart reset the preamble correlator
+  // mid-preamble, so BOTH radios were structurally incapable of ever
+  // locking a packet — hits=0 forever with every status byte healthy.
+  // Meshtastic does it the other way around: arm RX once (timeout
+  // infinity), and re-arm ONLY at packet boundaries. DIO1 (held high by
+  // the chip while a masked IRQ is pending) is the non-blocking gate;
+  // readData() clears the IRQ. A 30 s watchdog re-arm covers a lost
+  // edge (e.g. DIO1 missed while the chip was put in standby elsewhere).
+  std::optional<std::vector<uint8_t>> Receive(uint32_t /*timeout_ms*/) override {
+    static uint32_t s_rx_probe = 0;
+    if ((s_rx_probe++ % 2000) == 0) {
+      ESP_LOGI("tether.lora", "RXPROBE armed=%d dio1=%d st=0x%02x irq=0x%04x rssi=%.1f",
+               (int)rx_armed_,
+               (int)gpio_get_level(static_cast<gpio_num_t>(kPinSx1262Irq)),
+               (unsigned)module_->StatusPub(),
+               (unsigned)module_->IrqFlagsPub(),
+               (double)module_->getRSSI());
+    }
+    if (!rx_armed_) {
+      int16_t s = module_->startReceive(); // RX_TIMEOUT_INF, DIO1 on rx-complete
+      if (s != RADIOLIB_ERR_NONE) {
+        static int16_t s_last = 0;
+        if (s != s_last) { s_last = s; ESP_LOGW("tether.lora", "startReceive %d", (int)s); }
+        return std::nullopt;
+      }
+      rx_armed_ = true;
+      arm_ms_ = (uint32_t)(esp_timer_get_time() / 1000);
+      return std::nullopt;
+    }
+    if (gpio_get_level(static_cast<gpio_num_t>(kPinSx1262Irq)) == 0) {
+      if ((uint32_t)(esp_timer_get_time() / 1000) - arm_ms_ > 30000) {
+        rx_armed_ = false; // watchdog: DIO1 never fired
+      }
+      return std::nullopt;
+    }
     uint8_t buf[256];
-    // v7 receive is (buf, len, timeout). timeout=0 would block until a
-    // packet arrives; the caller's timeout keeps the RX pump non-blocking.
-    int16_t state = module_->receive(buf, sizeof(buf), timeout_ms);
-    if (state == RADIOLIB_ERR_RX_TIMEOUT) {
-      return std::nullopt; // normal: nothing arrived within the window
+    size_t want = module_->getPacketLength(false); // must precede readData
+    if (want == 0 || want > sizeof(buf)) want = sizeof(buf);
+    int16_t state = module_->readData(buf, want);
+    rx_armed_ = false; // re-arm on the next call (packet boundary)
+    if (state == RADIOLIB_ERR_SPI_CMD_FAILED || state < -200) {
+      // Error paths that did not clear the IRQ leave DIO1 stuck high;
+      // force STBY so the next startReceive() re-arms from a clean
+      // state (otherwise every pump iteration does SPI + BUSY-poll
+      // against a wedged chip and starves IDLE -> task_wdt storm).
+      module_->standby();
     }
     if (state != RADIOLIB_ERR_NONE) {
       static int16_t s_last_err = 0; static uint32_t s_err_n = 0;
@@ -197,14 +270,12 @@ module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
       static uint32_t s_hits = 0;
       ++s_hits;
       ESP_LOGI("tether.lora", "AIR RX #%u len=%u rssi=%.1f bytes=%02x %02x %02x %02x",
-               (unsigned)s_hits, (unsigned)module_->getPacketLength(false),
+               (unsigned)s_hits, (unsigned)want,
                (double)module_->getRSSI(), buf[0], buf[1], buf[2], buf[3]);
     }
-    size_t n = module_->getPacketLength();
-    if (n == 0 || n > sizeof(buf)) {
-      return std::nullopt;
-    }
-    return std::vector<uint8_t>(buf, buf + n);
+    // getPacketLength is only valid BEFORE readData (readData clears the
+    // length register) — `want` is the authoritative payload length.
+    return std::vector<uint8_t>(buf, buf + want);
   }
 
   float Rssi() override { return module_->getRSSI(); }
@@ -226,10 +297,12 @@ module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
   void Standby() override { module_->standby(); }
 
 private:
+  bool rx_armed_ = false;   // continuous RX armed (startReceive issued)
+  uint32_t arm_ms_ = 0;     // arming timestamp for the 30 s watchdog
   // Owned via a pointer so the destructor runs before the underlying
   // module is destroyed (the SX1262 object must outlive the SPI bus).
   std::unique_ptr<EspHal> hal_;
-  std::unique_ptr<SX1261> module_;
+  std::unique_ptr<SX1261Tether> module_;
   bool begun_ = false;  // full begin() done this power cycle?
   float freq_mhz_ = kDefaultFreqMhz;
 };

@@ -60,7 +60,7 @@ size_t AudioCapture::RunOnce() {
   I2SMic mic;
   size_t n = mic.ReadSamples(pcm_buf_, 160);
   static uint32_t s_probe_ctr = 0;
-  if ((s_probe_ctr++ % 50) == 0) {
+  if ((s_probe_ctr++ % 10) == 0) {
     ESP_LOGI("tether.audcap", "PROBE run#%u read=%u enc_ok=%u dropped=%u",
              (unsigned)s_probe_ctr, (unsigned)n, (unsigned)frames_encoded_,
              (unsigned)frames_dropped_);

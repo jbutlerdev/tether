@@ -246,6 +246,10 @@ int16_t SX126x::transmit(const uint8_t* data, size_t len, uint8_t addr) {
   while(true) {
     // yield for  multi-threaded platforms
     this->mod->hal->yield();
+    // taskYIELD() never preempts to IDLE0 from the high-priority radio
+    // task -> ESP-IDF task_wdt storm (backtraced here). Sleep-poll so
+    // IDLE runs; 1 ms granularity is irrelevant vs seconds of on-air.
+    this->mod->hal->delay(1);
 
     // check timeout
     if(this->mod->hal->millis() - start > timeout) {
@@ -298,6 +302,10 @@ int16_t SX126x::receive(uint8_t* data, size_t len, RadioLibTime_t timeout) {
   RadioLibTime_t start = this->mod->hal->millis();
   while(!this->mod->hal->digitalRead(this->mod->getIrq())) {
     this->mod->hal->yield();
+    // taskYIELD() alone starves IDLE0 (ESP-IDF task_wdt storm during
+    // TX/RX waits: these loops run up to 5x time-on-air = seconds at
+    // SF11). Actually block so IDLE can reset the watchdog.
+    this->mod->hal->delay(1);
     // safety check, the timeout should be done by the radio
     if(this->mod->hal->millis() - start > timeoutInternal) {
       softTimeout = true;
@@ -433,6 +441,10 @@ int16_t SX126x::scanChannel(const ChannelScanConfig_t &cfg) {
   // wait for channel activity detected or timeout
   while(!this->mod->hal->digitalRead(this->mod->getIrq())) {
     this->mod->hal->yield();
+    // taskYIELD() alone starves IDLE0 (ESP-IDF task_wdt storm during
+    // TX/RX waits: these loops run up to 5x time-on-air = seconds at
+    // SF11). Actually block so IDLE can reset the watchdog.
+    this->mod->hal->delay(1);
   }
 
   // check CAD result

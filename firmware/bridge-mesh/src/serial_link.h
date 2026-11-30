@@ -118,6 +118,12 @@ private:
   Preset pending_preset_{};
   bool pending_channel_ = false;
   uint8_t pending_ch_ = 0;
+  // Optional frequency override carried on kSetConfig (payload bytes
+  // 5..8, uint32 LE Hz). The bw-dependent channel table can't express
+  // every (bw, freq) combo we need for cross-board A/B tests, and the
+  // host must be able to re-pin the exact Hz without a reflash.
+  bool pending_freq_ = false;
+  uint32_t pending_freq_hz_ = 0;
 
   std::deque<bool> cad_results_;   // true = channel busy
   std::deque<bool> tx_done_queue_; // true = ack to send

@@ -95,22 +95,20 @@ void EspHal::delay(unsigned long ms) {
     return;
   }
 
-  // Hybrid sleep + busy-wait so the call is accurate even when
-  // CONFIG_FREERTOS_HZ < 1000. Sleep all-but-one tick under the
-  // scheduler, then busy-wait the remainder with microsecond precision.
-  // Worst-case busy-wait is one tick period (10 ms at the IDF default).
-  const uint64_t target_us = (uint64_t)esp_timer_get_time() + (uint64_t)ms * 1000ULL;
-
-  const TickType_t ticks = pdMS_TO_TICKS(ms);
-  if (ticks > 1) {
-    vTaskDelay(ticks - 1);
+  // Always yield to the scheduler. The previous "hybrid" form
+  // (vTaskDelay only when ticks > 1, busy-wait remainder via
+  // esp_rom_delay_us) made delay(1) a PURE busy-wait: the radio task's
+  // IRQ poll loops (SX126x::transmit/receive) starved IDLE0 and the
+  // ESP-IDF task watchdog fired in storms (backtraced through
+  // EspHal::yield/delay). 1-tick granularity is irrelevant against
+  // seconds-long on-air waits.
+  TickType_t ticks = pdMS_TO_TICKS(ms);
+  if (ticks < 1) {
+    ticks = 1;
   }
-
-  int64_t remaining_us = (int64_t)target_us - esp_timer_get_time();
-  if (remaining_us > 0) {
-    esp_rom_delay_us((uint32_t)remaining_us);
-  }
+  vTaskDelay(ticks);
 }
+
 
 void EspHal::delayMicroseconds(unsigned long us) { esp_rom_delay_us(us); }
 

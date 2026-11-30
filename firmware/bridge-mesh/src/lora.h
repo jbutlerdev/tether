@@ -210,6 +210,13 @@ public:
   }
 
   // Returns true on success, false on out-of-range channel.
+  // Direct frequency pin (Hz) — bypasses the bw-dependent channel
+  // table, which cannot express every (bw, freq) pair (e.g. BW250 at
+  // 902.125 to shadow a Meshtastic LONG_FAST node).
+  void SetFrequencyHz(uint64_t frequency_hz) {
+    backend_->SetFrequency(frequency_hz);
+  }
+
   bool SetChannel(uint8_t ch) {
     auto channel = Channel::FromIndex(ch);
     if (!channel.has_value()) {

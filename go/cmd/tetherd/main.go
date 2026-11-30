@@ -277,25 +277,79 @@ func errString(err error) string {
 // handleUplink is the receiver's OnMessage: hand the reassembled Opus
 // to the forge pipeline (STT → forge POST).
 func (d *Daemon) handleUplink(msg *radio.IncomingMessage) {
+	d.logger.Info("tetherd: uplink message complete",
+		"msg_id", msg.MessageID, "payload", len(msg.Payload),
+		"audio_kind", msg.AudioKind.String())
+	if os.Getenv("TETHERD_DUMP_OPUS") != "" {
+		fn := fmt.Sprintf("/tmp/tetherd-capture-%d.opus", msg.MessageID)
+		_ = os.WriteFile(fn, msg.Payload, 0o644)
+		d.logger.Info("tetherd: captured uplink opus", "file", fn, "bytes", len(msg.Payload))
+	}
 	audio := &forge.IncomingAudio{
 		ConversationID: append([]byte(nil), msg.ConversationID...),
 		MessageID:      msg.MessageID,
 		Payload:        append([]byte(nil), msg.Payload...),
 		CompletedAt:    msg.CompletedAt,
 	}
-	if err := d.pipeline.HandleIncomingAudio(d.ctx, audio); err != nil {
-		d.logger.Warn("tetherd: uplink handle", "err", err)
-	}
+	// The Receiver loop must NEVER block on network I/O: this
+	// handler runs on the receiver goroutine, and a hung STT or
+	// forge POST used to wedge the whole uplink (dataCh fills,
+	// every subsequent chunk is dropped with zero logs — observed
+	// as "bridge receives chunks but tetherd never completes").
+	// Dispatch asynchronously with a hard deadline.
+	go func() {
+		ctx, cancel := context.WithTimeout(d.ctx, 60*time.Second)
+		defer cancel()
+		if err := d.pipeline.HandleIncomingAudio(ctx, audio); err != nil {
+			d.logger.Warn("tetherd: uplink handle", "err", err)
+		}
+	}()
 }
 
 // handleUplinkAck is the receiver's OnAck: relay the cumulative-bitmap
 // ACK back over the bridge so the M5 sender can advance.
 func (d *Daemon) handleUplinkAck(ack *radio.OutgoingAck) {
-	ctx, cancel := context.WithTimeout(d.ctx, 500*time.Millisecond)
-	defer cancel()
-	if err := radio.SendAck(ctx, d.bridge, ack); err != nil {
-		d.logger.Warn("tetherd: relay ack", "err", err)
-	}
+	// Repeat the ACK: the handheld only re-arms its RX between
+	// chunks and while its own retransmits run, so a single ACK
+	// frame has a low chance of landing inside an armed window
+	// (observed: chunk retransmit cadence never collapsed to the
+	// 2 s ACK-timeout path with one copy). Three copies ~1 s apart
+	// covers the sender's retry window; ACK handling is idempotent.
+	// The handheld retransmits the pending chunk every ~2 s and each
+	// SF11 TX lasts ~2.2 s, so it is TX duty-cycled nearly 100%:
+	// an ACK (also ~1.3 s on air) only lands if it starts inside the
+	// sender's inter-retry gap. A long repeat train guarantees at
+	// least one ACK lands fully inside some gap.
+	// Repeats: 1 = the immediate ACK that loopback/host tests
+	// consume synchronously; 2..N are 1 s apart and target the
+	// handheld's inter-retry gaps (duty-cycle contention — see
+	// comment above). The wait is done BEFORE dispatching
+	// repeat i (i == 0 dispatches immediately): a post-dispatch
+	// sleep would let a cancelled d.ctx (test teardown) abort
+	// the remaining dispatches and starve a slow receiver.
+	// Own goroutine: OnAck runs on the Receiver thread, and the
+	// repeat train takes seconds — inline here it blocks the
+	// receiver from reassembling the NEXT chunk (loopback test
+	// caught it: chunk 0 acked, sender retry budget exhausted
+	// while the receiver slept 1 s per repeat).
+	go func() {
+		for i := 0; i < 12; i++ {
+			if i > 0 {
+				select {
+				case <-d.ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
+			ctx, cancel := context.WithTimeout(d.ctx, 500*time.Millisecond)
+			err := radio.SendAck(ctx, d.bridge, ack)
+			cancel()
+			if err != nil {
+				d.logger.Warn("tetherd: relay ack", "err", err)
+				return
+			}
+		}
+	}()
 }
 
 // downlinkAdapter implements forge.Radio. The pipeline hands it a

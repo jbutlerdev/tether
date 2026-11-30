@@ -1,5 +1,6 @@
 // serial_link.cpp — see serial_link.h. See plan.md §3.3.
 
+#include <Arduino.h>
 #include "serial_link.h"
 
 extern "C" volatile bool g_radio_ready;  // defined at bottom of file
@@ -46,6 +47,9 @@ void SerialLink::Step() {
     WireLog(serial_.get(), "p0 cfg>");
 #endif
     radio_->Init(pending_preset_);
+    if (pending_freq_) {
+      radio_->SetFrequencyHz(pending_freq_hz_);
+    }
 #ifdef TETHER_WDTDBG
     WireLog(serial_.get(), "<cfg ok");
 #endif
@@ -77,6 +81,8 @@ void SerialLink::Step() {
     }
 #endif
     decoder_.Feed(tether::span<const uint8_t>(buf, n));
+    Serial.printf("[BR] rd %u %02x %02x %02x %02x\n", (unsigned)n, buf[0],
+                  buf[1], n > 2 ? buf[2] : 0, n > 3 ? buf[3] : 0);
   }
 
   // 2. Pull any complete frames out of the decoder and handle them.
@@ -176,10 +182,26 @@ bool SerialLink::HandleSerialFrame(const Frame &f) {
     p.sync_word = f.payload[4];
     pending_preset_ = p;
     pending_config_ = true;
+    // Optional uint32 LE frequency override (Hz) in payload[5..8]:
+    // the bw-dependent channel table cannot express every (bw, freq)
+    // pair needed for cross-board A/B (e.g. BW250 @ 902.125 to shadow
+    // a Meshtastic LONG_FAST node).
+    if (f.payload.size() >= 9) {
+      pending_freq_hz_ = static_cast<uint32_t>(f.payload[5]) |
+                         (static_cast<uint32_t>(f.payload[6]) << 8) |
+                         (static_cast<uint32_t>(f.payload[7]) << 16) |
+                         (static_cast<uint32_t>(f.payload[8]) << 24);
+      pending_freq_ = (pending_freq_hz_ >= 150000000ULL &&
+                       pending_freq_hz_ <= 960000000ULL);
+    } else {
+      pending_freq_ = false;
+    }
     return true;
   }
 
   case FrameType::kAck: {
+      Serial.printf("[BR] kAck rdy=%d len=%u\n", (int)g_radio_ready,
+                    (unsigned)f.payload.size());
       if (!g_radio_ready) {
         return false;  // pre-init frames are dropped, not queued
       }

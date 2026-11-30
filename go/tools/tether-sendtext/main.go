@@ -40,6 +40,7 @@ func main() {
 		txWait = flag.Duration("wait", 5*time.Second, "how long to wait for kTxDone")
 		count  = flag.Int("count", 1, "repeat the transmission N times (covers RX windows)")
 		gap    = flag.Duration("gap", 300*time.Millisecond, "spacing between repeated transmissions")
+		rawMode = flag.Bool("raw", false, "send literal text as payload (CMD: hooks)")
 		sf     = flag.Int("sf", 11, "spreading factor (6..12)")
 		bwKhz  = flag.Int("bw", 125, "bandwidth kHz (125|250|500)")
 		cr     = flag.Int("cr", 8, "coding rate denominator (5..8 => 4/5..4/8)")
@@ -117,6 +118,9 @@ func main() {
 		TotalSeqs:       1,
 		MsgType:         protocolpb.MsgType_MSG_TYPE_UI_UPDATE,
 		Payload:         ciBytes,
+	}
+	if *rawMode {
+		env.Payload = []byte(*text)
 	}
 
 	dones := 0

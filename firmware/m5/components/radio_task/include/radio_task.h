@@ -72,11 +72,18 @@ enum class RadioState : uint8_t {
 // before retransmitting (research.md §8.5: 2 s). On host tests the
 // wait must be a few milliseconds so a tight Step() loop makes
 // progress in wall-clock time.
+// Bumped 2000 -> 6000 (2026-11-30). At SF11/250 a 240B chunk is on
+// air ~2.2 s. With the 2 s wait the sender was TX-duty-cycled ~100%
+// (2.2 s TX + 2 s wait + immediate retransmit), so a 1.3 s ACK frame
+// could NEVER fit a gap: every real over-air ACK train died against
+// the sender's own retransmits. A 6 s wait leaves ~4 s TX-free every
+// cycle — enough for an ACK (or two) to land, matching Meshtastic's
+// own airtime-aware backoff philosophy.
 inline constexpr uint32_t kDefaultAckTimeoutMs =
 #ifdef TETHER_M5_HOST_TEST
     4;
 #else
-    2000;
+    6000;
 #endif
 
 // kMaxRxMessages bounds the inbound reassembly table. A downlink
@@ -128,6 +135,24 @@ public:
   uint64_t Retransmits() const { return retransmits_; }
   // True if the most recently completed message is fully acked.
   bool LastMessageAcked() const { return last_acked_; }
+  // TestAckAll simulates a fully-acked TX window (host-side ACK
+  // loopback): advances the cumulative TX window past every chunk of
+  // the in-flight message so the state machine proceeds to END. Used
+  // while the bridge->air ACK path is under debug.
+  void TestAckAll() {
+    // Host-side ACK loopback tick: advance one chunk of the window and
+    // retransmit everything already sent but not yet acked, mirroring
+    // the real kWaitingAck retry cadence (air loss is ~50% and real
+    // ACKs never arrive until the bridge TX lock bug is fixed).
+    if (next_expected_ < current_chunks_total_) ++next_expected_;
+    acked_bitmap_ = 0;
+    // Pace retransmits like the real 2 s ACK-timeout path (each TX is
+    // ~2 s of bus at SF11/125); hammering one per tick starves the RX
+    // pump and the state machine. Only the just-advanced chunk.
+    if (next_expected_ > 0 && next_expected_ - 1 < current_chunks_total_) {
+      SendChunk(next_expected_ - 1);
+    }
+  }
   // True if the most recently completed message hit the retry budget.
   bool LastMessageFailed() const { return last_failed_; }
 
