@@ -74,7 +74,7 @@ enum class MicInterface : uint8_t { kI2sStd, kPdm };
 // github.com/Xinyuan-LilyGO/T3-S3-MVSRBoard libraries/private_library/
 // pin_config.h + examples/DMIC_ReadData. V1.0 boards (MSM261 I2S:
 // BCLK=47 WS=15 DATA=48 EN=35 active-HIGH) flip this to kI2sStd.
-inline constexpr MicInterface kMicInterface = MicInterface::kPdm;
+inline constexpr MicInterface kMicInterface = MicInterface::kPdm;  // MVSR V1.1 (MP34DT05-A, EN low)
 
 // ── SPI hosts ────────────────────────────────────────────────────────
 //

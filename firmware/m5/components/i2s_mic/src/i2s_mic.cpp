@@ -177,12 +177,12 @@ bool I2SMic::Init() {
     std_cfg.gpio_cfg.ws = board::kPinI2sWs;
     std_cfg.gpio_cfg.din = board::kPinI2sDin;
     std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED; // RX-only
-    // TETHER_MIC_FMT_C: the MSM261S4030H0R0 datasheet REQUIRES MCLK
-    // (256 x fs). With mclk unused the die never powers its ADC:
-    // DATA idles in a deterministic pattern independent of sound
-    // (observed identical MIC RAW on silent and loud takes). LilyGo
-    // routes MCLK to GPIO46 on the T3-S3 line.
-    std_cfg.gpio_cfg.mclk = GPIO_NUM_46;
+    // NO MCLK. GPIO46 is the MVSR BACKPLATE VIBRATION MOTOR drive
+    // (T3-S3-MVSRBoard README "Vibration motor pins: DATA IO46") —
+    // driving I2S MCLK there buzzes the motor nonstop. The mic die
+    // runs fine without MCLK when EN polarity is right (V1.1 PDM +
+    // EN low), so MCLK was never the missing ingredient.
+    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
     std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
     std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
     std_cfg.gpio_cfg.invert_flags.ws_inv = false;
