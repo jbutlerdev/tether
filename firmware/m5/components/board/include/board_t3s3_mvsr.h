@@ -69,7 +69,12 @@ enum class MicInterface : uint8_t { kI2sStd, kPdm };
 // MSM261 digital I2S mic (LilyGO pin_config.h: MSM261_BCLK=47,
 // MSM261_WS=15, MSM261_DATA=48, MSM261_EN=35) — standard I2S, not
 // PDM. Flip back to kPdm only for a genuine V1.1 MVSR backplate.
-inline constexpr MicInterface kMicInterface = MicInterface::kI2sStd;
+// V1.1 backplate (MP34DT05-A PDM: LRCLK=15, DATA=48, EN=35 ACTIVE-LOW;
+// no BCLK net). Verified against
+// github.com/Xinyuan-LilyGO/T3-S3-MVSRBoard libraries/private_library/
+// pin_config.h + examples/DMIC_ReadData. V1.0 boards (MSM261 I2S:
+// BCLK=47 WS=15 DATA=48 EN=35 active-HIGH) flip this to kI2sStd.
+inline constexpr MicInterface kMicInterface = MicInterface::kPdm;
 
 // ── SPI hosts ────────────────────────────────────────────────────────
 //

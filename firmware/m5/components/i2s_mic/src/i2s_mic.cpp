@@ -200,7 +200,16 @@ bool I2SMic::Init() {
     en_cfg.pin_bit_mask = 1ULL << static_cast<int>(board::kPinMicEn);
     en_cfg.mode = GPIO_MODE_OUTPUT;
     gpio_config(&en_cfg);
-    gpio_set_level(board::kPinMicEn, 1);
+    // EN polarity is REV-SPECIFIC (LilyGo T3-S3-MVSRBoard example,
+    // examples/DMIC_ReadData/DMIC_ReadData.ino):
+    //   V1.0 MSM261S4030H0R (I2S):  digitalWrite(MSM261_EN, HIGH)
+    //   V1.1 MP34DT05-A    (PDM):   digitalWrite(MP34DT05TR_EN, LOW)
+    // Driving the wrong level leaves the die unpowered and DATA
+    // returns a CONSTANT digital pattern on silent AND loud takes —
+    // exactly the symptom that hid the mic for days. PDM implies the
+    // V1.1 backplate, so the interface selection picks the polarity.
+    gpio_set_level(board::kPinMicEn,
+                   board::kMicInterface == board::MicInterface::kPdm ? 0 : 1);
     esp_rom_delay_us(2000);  // let the mic supply settle before first read
   }
   ESP_LOGI(kTag, "mic init OK: iface=%s port=%d en=%d",
