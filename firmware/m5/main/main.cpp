@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include <cstring>
 #include <cstdio>
+#include <cmath>
 #include <cstdint>
 #include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
@@ -63,7 +64,13 @@ constexpr UBaseType_t kPrioStorage = 15;
 constexpr UBaseType_t kPrioConvMgr = 16;
 constexpr UBaseType_t kPrioUi = 8;
 constexpr UBaseType_t kPrioWatchdog = 10;
-constexpr size_t kStackAudio = 12288; // opus CELT needs >>4KB (IDF counts BYTES)
+constexpr size_t kStackAudio = 32768;
+// Was 12288: SILK FLP pitch_analysis_core_FLP (reached ONLY with
+// voiced audio — DTX silence never goes there, which is why this
+// hid for weeks) overflows it and trips the FreeRTOS stack-canary
+// watchpoint: "Guru Meditation: Stack canary watchpoint triggered
+// (audio_capture)" the instant any real sound reached the encoder.
+// Opus float encode needs ~24 KB per the upstream guidance.
 constexpr size_t kStackRadio = 12288;
 constexpr size_t kStackStorage = 4096;
 constexpr size_t kStackConvMgr = 4096;
@@ -272,6 +279,40 @@ void OnIncomingPacket(const tether::m5::IncomingPacket &pkt) {
         if (g_ptt->State() != tether::m5::PttState::kIdle) g_ptt->Reset();
         g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kPress});
         g_cmd_release_at = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) + 4000;
+      } else if (cmd.rfind("TONE", 0) == 0) {
+        // 1.5 s of 440 Hz @ 8 kHz into the capture path, then PTT.
+        static int16_t tone[12000];
+        for (int i = 0; i < 12000; ++i) {
+          double t = (double)i / 8000.0;
+          tone[i] = (int16_t)(12000.0 * sin(2.0 * 3.14159265 * 440.0 * t));
+        }
+        { static tether::m5::I2SMic inj; inj.InjectForTest(tone, 12000); }
+        if (g_ptt && g_ptt->State() != tether::m5::PttState::kIdle) g_ptt->Reset();
+        if (g_ptt) g_ptt->OnButton({tether::m5::Button::kPtt, tether::m5::Event::kPress});
+        g_cmd_release_at = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) + 1600;
+        ESP_LOGI(kTag, "CMD: TONE injected");
+      } else if ((cmd.rfind("MESH", 0) == 0 || cmd.rfind("TETHER", 0) == 0) &&
+                 g_radio) {
+        // Radio-profile switch over the air. The console 'm'/'n'
+        // keys are effectively unreachable under radio load (CDC
+        // drains ~1 char/4 s) and the profile is VOLATILE (every
+        // boot resets to tether defaults while the bridge keeps its
+        // kSetConfig profile — TRAP #19, the "flaky link" root
+        // cause). CMD:MESH = Meshtastic LONG_FAST (BW250/CR45/2B @
+        // 902.125), CMD:TETHER = same air params at 902.3 to match
+        // the bridge's default channel.
+        bool mesh = cmd.rfind("MESH", 0) == 0;
+        tether::m5::Preset p;
+        p.spread_factor = tether::m5::SpreadFactor::kSF11;
+        p.bandwidth_hz = tether::m5::BandwidthHz::k250kHz;
+        p.coding_rate = tether::m5::CodingRate::k4_5;
+        p.tx_power_dbm = 20;
+        p.sync_word = 0x2B;
+        g_radio->Init(p);
+        g_radio->SetFrequencyHz(mesh ? 902125000ULL : 902300000ULL);
+        ESP_LOGI(kTag, "RADIOCFG(OTA): %s (SF11 BW250 CR45 sync2B %s)",
+                 mesh ? "meshtastic LONG_FAST" : "mesh-like @902.3",
+                 mesh ? "902.125" : "902.3");
       }
       break;
     }

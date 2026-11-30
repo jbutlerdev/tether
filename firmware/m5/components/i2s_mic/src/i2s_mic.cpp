@@ -145,7 +145,12 @@ bool I2SMic::Init() {
     // are the stable API), then set only the two GPIO pins the v5.2 PDM
     // RX gpio config exposes: .clk (PDM clock) and .din (PDM data).
     i2s_pdm_rx_config_t pdm_cfg = {};
-    pdm_cfg.clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(8000);
+    // TETHER_MIC_FMT_B: PDM clock must be the SAMPLE RATE times the
+    // oversampling ratio (>=64). 8 kHz gave 8000/64 = 125 SPS: the
+    // DMA moved bytes but the capture task consumed them as 8 kHz
+    // PCM -> 4 s of "audio" was really 50 ms of PDM, and Opus DTX'd
+    // every frame.
+    pdm_cfg.clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(16000);
     pdm_cfg.slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                       I2S_SLOT_MODE_MONO);
     pdm_cfg.gpio_cfg.clk = board::kPinI2sWs;  // PDM clock
@@ -172,7 +177,12 @@ bool I2SMic::Init() {
     std_cfg.gpio_cfg.ws = board::kPinI2sWs;
     std_cfg.gpio_cfg.din = board::kPinI2sDin;
     std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED; // RX-only
-    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+    // TETHER_MIC_FMT_C: the MSM261S4030H0R0 datasheet REQUIRES MCLK
+    // (256 x fs). With mclk unused the die never powers its ADC:
+    // DATA idles in a deterministic pattern independent of sound
+    // (observed identical MIC RAW on silent and loud takes). LilyGo
+    // routes MCLK to GPIO46 on the T3-S3 line.
+    std_cfg.gpio_cfg.mclk = GPIO_NUM_46;
     std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
     std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
     std_cfg.gpio_cfg.invert_flags.ws_inv = false;
@@ -205,6 +215,10 @@ bool I2SMic::Init() {
 #endif
 }
 
+#ifndef TETHER_M5_HOST_TEST
+static std::vector<int16_t> g_inject;
+#endif
+
 size_t I2SMic::ReadSamples(int16_t *out, size_t max_samples) {
 #ifdef TETHER_M5_HOST_TEST
   extern std::vector<int16_t> g_mic_injected;
@@ -216,6 +230,12 @@ size_t I2SMic::ReadSamples(int16_t *out, size_t max_samples) {
   }
   return 0;
 #else
+  if (!g_inject.empty() && out) {
+    size_t n = max_samples < g_inject.size() ? max_samples : g_inject.size();
+    for (size_t i = 0; i < n; ++i) out[i] = g_inject[i];
+    g_inject.erase(g_inject.begin(), g_inject.begin() + n);
+    return n;
+  }
   i2s_chan_handle_t rx = nullptr;
   if constexpr (board::kI2sMicPort == board::kI2sAmpPort) {
     rx = g_i2s_rx_handle; // shared (M5)
@@ -253,13 +273,15 @@ void I2SMic::Stop() {
 #endif
 }
 
+// On-target test injection: when non-empty, ReadSamples drains this
+// buffer INSTEAD of I2S (CMD:TONE separates "mic die dead" from
+// "encoder/path dead").
 void I2SMic::InjectForTest(const int16_t *samples, size_t n) {
 #ifdef TETHER_M5_HOST_TEST
   extern std::vector<int16_t> g_mic_injected;
   g_mic_injected.assign(samples, samples + n);
 #else
-  (void)samples;
-  (void)n;
+  g_inject.assign(samples, samples + n);
 #endif
 }
 
