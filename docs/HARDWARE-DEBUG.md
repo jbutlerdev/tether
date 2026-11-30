@@ -210,3 +210,35 @@ not actually driving DATA. Next experiments: MIC RAW hex dump (in
 firmware), try ws_pol/bit_shift/slot variants, and confirm the MVS
 backplate mic part number (MP34DT05 PDM on some revisions -> would
 need kMicInterface kPdm, CLK=WS pin, DATA=DIN pin).
+
+## TRAP #21 (SOLVED 2026-11-30) — voiced audio reboots the handheld: stack canary in SILK
+
+`CMD:TONE` (440 Hz PCM injected into `I2SMic::ReadSamples`, then PTT)
+reproduced it instantly: `Guru Meditation: Stack canary watchpoint
+triggered (audio_capture)` inside `silk_pitch_analysis_core_FLP`
+(backtrace `silk_Encode -> opus_encode_native -> OpusEncoder::EncodeFrame
+-> AudioCapture::RunOnce`). The 12 KB capture-task stack suffices for
+DTX-silence frames ONLY — SILK float pitch search runs solely on voiced
+input. So "mic frames arrive but nothing ever transcribes" was really
+"the board REBOOTS the moment real sound reaches the encoder", and those
+reboots looked like the earlier mystery resets. Fix: `kStackAudio 12288
+-> 32768`. Validated immediately: voiced frames (avg 20 B) -> LoRa ->
+bridge -> tetherd -> Parakeet -> **webui transcript `Yeah.`**, with
+genuine over-air 62 B ACK frames driving `uplink message complete`.
+
+**Lesson**: any encoder whose silent path short-circuits (DTX/VAD/CBR)
+must be integration-tested with a SYNTHETIC VOICED signal, not room
+silence — silence exercises ~30 % of the DSP stack.
+
+## Mic die itself (STILL OPEN)
+
+With the crash fixed, ambient capture STILL returns the deterministic
+`6,1800,-19514,-14834` pattern: the MSM261 is not driving DATA. Ruled
+out so far (each reflashed + retested): std `bit_shift=false`, PDM RX
+@8 kHz and @16 kHz (CLK=GPIO15, DATA=GPIO48), std + MCLK on GPIO46.
+The pattern is byte-identical across silent AND loud takes in every
+configuration -> the die is not clocked/biased per datasheet.
+**Next**: the MVSR backplate schematic (LilyGo publishes per-backplate
+pin_maps) or a scope on BCLK/WS/MCLK/DATA at the backplate header during
+a take to find the dead line. `CMD:TONE` remains the way to exercise the
+full voice chain independent of the mic.
