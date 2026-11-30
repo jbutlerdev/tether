@@ -160,3 +160,53 @@ If the bridge app hangs before USB init (enumerates 239a:8029 then
 silent serial, no re-enumeration): that's a spin/printf in radio init
 starving TinyUSB — see docs/OTA-BLE.md "Firmware landmine"; the board is
 recoverable by reflashing via the `AdaDFU` BLE bootloader, no buttons.
+
+## Session 2026-11-30: the "flaky radio" meta-traps (16-20)
+
+TRAP #16 — FEM pins on RAK4631: `setRfSwitchPins(37, 39)` flips
+RadioLib into software RF-switch and MUTES TX at the FEM. Meshtastic's
+canonical rak4631 variant comments out TXEN/RXEN and uses only
+`setDio2AsRfSwitch(true)`. Symptom: `TX st=0` forever, zero AIR RX.
+
+TRAP #17 — fake `TX st=0`: RadioLib `transmit()` polls
+`while(!digitalRead(IRQ))`; a DIO1 latched HIGH by a previously
+delivered RX packet (continuous RX leaves it set until `readData`)
+makes it exit instantly — success without RF. Fix on BOTH boards:
+clear IRQs (`clearIrq(RADIOLIB_SX126X_IRQ_ALL)`) immediately before
+`transmit()`. The bridge-side variant degraded with uptime: fresh
+boards hear each other; after ~30-60 min TX goes phantom while RX,
+serial and liveness all look perfect. Until the pre-clear build is
+flashed everywhere, **treat "X stopped hearing Y" as "restart both
+radios" before any protocol debugging.**
+
+TRAP #18 — ACK-over-air was never a CRC problem: it is duty-cycle
+math. At SF11/250 a 240 B chunk is ~2.2 s on air and the sender
+retried every 2 s → ~100% TX duty → a 1.3 s ACK can never fit a gap.
+kDefaultAckTimeoutMs 6000 opens ~4 s TX-free cycles; tetherd answers
+each chunk ACK with a 12x/1 s repeat train. Verified end-to-end:
+chunk flow collapsed to real over-air ACKs (AIR RX #44-48,
+`uplink message complete msg_id=1 payload=241`).
+
+TRAP #19 — the 'm' profile is volatile: MVS boots on tether defaults
+(BW125/CR4:8/sync F3/902.3) and only speaks to the bridge after the
+console 'm' (Meshtastic LONG_FAST). A board reboot silently un-does
+'m' — this explains nearly ALL "link died at random times" episodes
+(both ends must be re-aligned with 'm' + kSetConfig after ANY boot).
+Automate or make the profile persistent before trusting field tests.
+
+TRAP #20 — receiver-thread starvation in tetherd: OnMessage/OnAck ran
+inline on the Receiver goroutine; one hung STT/forge HTTP call (no
+timeout) or an inline ACK repeat sleep wedged reassembly and dropped
+every later chunk with ZERO logs (transport drops silently when its
+rx channel is full). Both handlers are now own-goroutine + deadline.
+Symptom to recognize: bridge serial shows `rd` chunk frames but
+tetherd never logs `uplink message complete`.
+
+Mic status (open): a 4 s take encodes 94 Opus frames (CAPSTAT) but
+every frame is 6 B (DTX silence) and MIC PROBE reports rms 13k/peak
+32626 CONSTANT for silent AND loud input — the I2S-std MSM261 pins
+(47/15/48, EN 35) sample a constant digital pattern, i.e. the mic is
+not actually driving DATA. Next experiments: MIC RAW hex dump (in
+firmware), try ws_pol/bit_shift/slot variants, and confirm the MVS
+backplate mic part number (MP34DT05 PDM on some revisions -> would
+need kMicInterface kPdm, CLK=WS pin, DATA=DIN pin).
