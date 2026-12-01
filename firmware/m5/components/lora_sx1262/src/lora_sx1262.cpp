@@ -230,6 +230,29 @@ module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
                (unsigned)module_->IrqFlagsPub(),
                (double)module_->getRSSI());
     }
+    // SCHEDULED SELF-HEAL (see bridge lora_radiolib.cpp): the SX1261
+    // deterministically enters an RF-frozen state 2-6 min after
+    // bring-up — no preamble lock, RSSI pinned at floor, DIO1 dead —
+    // while SPI register reads stay healthy, so no in-band probe can
+    // detect it. Replay a full POR + bring-up every 120 s; the one
+    // ~50 ms blind window per cycle is far cheaper than permanent
+    // deafness.
+    {
+      static uint32_t s_last_heal = 0;
+      uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+      if (now - s_last_heal > 120000) {
+        s_last_heal = now;
+        ESP_LOGI("tether.lora", "SELFHEAL: periodic rst+reinit");
+        gpio_set_level(static_cast<gpio_num_t>(kPinSx1262Reset), 0);
+        esp_rom_delay_us(300);
+        gpio_set_level(static_cast<gpio_num_t>(kPinSx1262Reset), 1);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        begun_ = false;
+        rx_armed_ = false;
+        Configure(last_preset_);
+        return std::nullopt;
+      }
+    }
     if (!rx_armed_) {
       // BUSY GATE (see bridge lora_radiolib.cpp for the full story):
       // startReceive while SX1261 asserts BUSY hard-locks the chip

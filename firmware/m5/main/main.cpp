@@ -330,11 +330,57 @@ void OnIncomingPacket(const tether::m5::IncomingPacket &pkt) {
 
 // FreeRTOS task entry points.
 void RadioTaskEntry(void * /*arg*/) {
+#ifdef ESP_TASK_WDT_H_
+  // Dead-man: subscribe the radio pump to the task watchdog with
+  // panic. If Step() ever blocks forever (RadioLib BUSY-poll against
+  // a dead SX1261 did exactly that — log frozen at t=2230s while the
+  // idle task kept the global WDT quiet), the WDT panics and the
+  // board reboots into a fresh radio within 10 s.
+  esp_task_wdt_init(&(esp_task_wdt_config_t){
+      .timeout_ms = 10000, .idle_core_mask = 0, .trigger_panic = true});
+  esp_task_wdt_add(nullptr);
+#endif
   for (;;) {
+    // Feed AFTER a completed Step(): a hang INSIDE Step() (RadioLib
+    // BUSY-wait on a dead chip) must starve the feed and panic —
+    // feeding at the top tolerated N hung iterations (observed: pump
+    // frozen at "RX call#1" for 34 min, WDT silent).
     if (g_radio_task) {
       g_radio_task->Step();
+#ifdef ESP_TASK_WDT_H_
+      esp_task_wdt_reset();
+#endif
+      // Unattended link-probe beacon: every 30 s send a tiny DATA
+      // message so bridge hits / tetherd decode / STT wiring can be
+      // validated with nobody at the PTT button. Same chunking + ACK
+      // path a real take rides. Remove once PTT E2E is signed off.
+      {
+        static uint32_t s_last_beacon = 0;
+        static uint32_t s_bcn_seq = 0;
+        uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        if (s_last_beacon == 0) s_last_beacon = now;
+        if (now - s_last_beacon >= 30000) {
+          s_last_beacon = now;
+          // ~660B = 3 chunks at 240B: exercises fragmentation, the
+          // per-chunk ACK path and tetherd reassembly, not just a
+          // single-shot frame.
+          std::string msg = "BEACON " + std::to_string(++s_bcn_seq) +
+                            " " + std::string(640, 'x');
+          std::vector<uint8_t> pl(msg.begin(), msg.end());
+          static const uint8_t kConv[16] = {0};
+          g_radio_task->Enqueue(kConv, std::move(pl));
+        }
+      }
       // Brief yield between steps; the radio task pumps TX + RX.
       vTaskDelay(pdMS_TO_TICKS(10));
+    } else {
+#ifdef ESP_TASK_WDT_H_
+      esp_task_wdt_reset();
+#endif
+      vTaskDelay(pdMS_TO_TICKS(10));  // never busy-spin: g_radio_task
+                                      // is null early boot; a yield-
+                                      // free loop starves the idle
+                                      // task into a WDT panic
     }
   }
 }

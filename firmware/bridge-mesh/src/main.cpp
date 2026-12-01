@@ -183,6 +183,18 @@ void setup() {
 #else
   constexpr uint32_t kWdtBase = 0x40010000u;
 #endif
+  // WDT clock source: the counter runs off LFCLK (32.768 kHz). This
+  // app links the S140 softdevice but never calls
+  // sd_softdevice_enable(), so nothing starts LFCLK — a WDT configured
+  // without LFCLK simply never ticks (observed: loop hung >10 min in a
+  // RadioLib BUSY-wait with WDT1 "armed"). Start it at the register
+  // level: SRC=RC, TASKS_LFCLKSTART.
+  {
+    volatile uint32_t *clock = reinterpret_cast<volatile uint32_t *>(0x40000000u);
+    clock[0x518 / 4] = 0;  // LFCLKSRC = RC (no external xtal dependency)
+    clock[0x000 / 4] = 1;  // TASKS_LFCLKSTART
+    // RC startup ~ms; do not block on EVENTS_LFCLKSTARTED here.
+  }
   g_wdt = reinterpret_cast<volatile uint32_t *>(kWdtBase);
   volatile uint32_t *wdt = g_wdt;
   wdt[0x50C / 4] = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) |

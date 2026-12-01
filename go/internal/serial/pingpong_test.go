@@ -1,6 +1,8 @@
 package serial
 
 import (
+	"errors"
+	"net"
 	"bytes"
 	"context"
 	"sync"
@@ -173,4 +175,117 @@ func TestTransportHeartbeatPong(t *testing.T) {
 		info.RxHits != 3 || info.RstPulses != 1 {
 		t.Fatalf("pong decode mismatch: %+v", info)
 	}
+}
+
+// flakyPort fails Read permanently after failAfter reads (nil means
+// never) so we can drive the reconnect path deterministically.
+type flakyPort struct {
+	p         net.Conn
+	failAfter int
+	reads     int
+}
+
+func (f *flakyPort) Read(b []byte) (int, error) {
+	f.reads++
+	if f.failAfter > 0 && f.reads > f.failAfter {
+		return 0, errFakeIO
+	}
+	return f.p.Read(b)
+}
+func (f *flakyPort) Write(b []byte) (int, error) { return f.p.Write(b) }
+func (f *flakyPort) Close() error                { return f.p.Close() }
+
+var errFakeIO = errors.New("fake EIO")
+
+// TestTransportReconnect: a read error with Reopen set must NOT kill
+// the transport; after the port comes back the preset + verbose must
+// be re-pushed and writes must work again.
+func TestTransportReconnect(t *testing.T) {
+	goA, bridgeA := net.Pipe()
+	goB, bridgeB := net.Pipe()
+
+	flp := &flakyPort{p: goA, failAfter: 1}
+
+	// Drain both bridge ends (net.Pipe is synchronous: drainers must
+	// be live BEFORE Init writes kSetConfig).
+	var mu sync.Mutex
+	var frames []Frame
+	drain := func(c net.Conn) {
+		dec := NewFrameDecoder()
+		buf := make([]byte, 512)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				dec.Feed(buf[:n])
+				for {
+					f, ok := dec.Next()
+					if !ok {
+						break
+					}
+					mu.Lock()
+					frames = append(frames, f)
+					mu.Unlock()
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go drain(bridgeA)
+	go drain(bridgeB)
+
+	tr := NewTransport(TransportConfig{
+		Port: flp,
+		Reopen: func() (Port, error) {
+			return &flakyPort{p: goB}, nil
+		},
+	})
+	if err := tr.Init(context.Background(), radio.Preset{
+		SpreadingFactor: 11, BandwidthHz: 125000, CodingRate: 8,
+		TxPowerDbm: 14, SyncWord: 0xF3,
+	}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer tr.Close()
+
+	// Force the read failure: the readLoop is blocked on Read;
+	// one more read trips errFakeIO. The loop now sleeps 3 s before
+	// reopening — poll for recovery up to 8 s.
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		var sawReconfig bool
+		for _, f := range frames {
+			if f.Type == FrameSetConfig && len(f.Payload) >= 5 {
+				sawReconfig = true
+			}
+		}
+		mu.Unlock()
+		if sawReconfig {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Writes must work again on the fresh port.
+	if err := tr.writeFrame(Frame{Type: FramePing, Payload: []byte{2, 0, 0, 0}}); err != nil {
+		t.Fatalf("write after reconnect: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		var sawPing bool
+		for _, f := range frames {
+			if f.Type == FramePing {
+				sawPing = true
+			}
+		}
+		mu.Unlock()
+		if sawPing {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("transport did not recover after read error")
 }

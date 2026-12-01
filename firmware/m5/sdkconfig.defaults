@@ -16,3 +16,5 @@ CONFIG_COMPILER_CXX_EXCEPTIONS=y
 # in this commit; the suppression is here as a safety net for
 # downstream code.
 CONFIG_I2S_SUPPRESS_DEPRECATE_WARN=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10

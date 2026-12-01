@@ -65,6 +65,13 @@ type TransportConfig struct {
 	LogHandler    LogHandler
 	CadHandler    CadHandler
 	TxDoneHandler TxDoneHandler
+	// Reopen, when non-nil, enables auto-reconnect: on a read error
+	// (USB re-enumeration after the bridge's wedge self-reboot, a
+	// transient EIO, ...) the read loop retries opening the port every
+	// few seconds instead of killing the transport forever. On each
+	// successful reopen the last kSetConfig preset (+ verbose state)
+	// is re-pushed, because the bridge came back fresh.
+	Reopen func() (Port, error)
 }
 
 // Transport implements radio.Radio over a serial port + the bridge
@@ -73,7 +80,12 @@ type Transport struct {
 	rawMu   sync.Mutex
 	raw     []byte
 	rawHead []byte
+	portMu sync.Mutex // guards port swaps between writeFrame and reconnect
 	port       Port
+	reopen     func() (Port, error)
+	lastPreset []byte // kSetConfig payload for re-push after reconnect
+	lastCh     []byte // kSetChannel payload (if any)
+	verboseOn  bool
 	logHandler LogHandler
 	cadHandler CadHandler
 	txHandler  TxDoneHandler
@@ -168,6 +180,9 @@ func (t *Transport) SetVerbose(on bool) error {
 	if on {
 		v = 1
 	}
+	t.mu.Lock()
+	t.verboseOn = on
+	t.mu.Unlock()
 	return t.writeFrame(Frame{Type: FrameVerbose, Payload: []byte{v}})
 }
 
@@ -177,6 +192,7 @@ func (t *Transport) SetVerbose(on bool) error {
 func NewTransport(cfg TransportConfig) *Transport {
 	return &Transport{
 		port:       cfg.Port,
+		reopen:     cfg.Reopen,
 		logHandler: cfg.LogHandler,
 		cadHandler: cfg.CadHandler,
 		txHandler:  cfg.TxDoneHandler,
@@ -218,6 +234,13 @@ func (t *Transport) Init(_ context.Context, preset radio.Preset) error {
 		byte(preset.TxPowerDbm),
 		preset.SyncWord,
 	}
+	if preset.FrequencyHz >= 150_000_000 && preset.FrequencyHz <= 960_000_000 {
+		f := preset.FrequencyHz
+		payload = append(payload, byte(f), byte(f>>8), byte(f>>16), byte(f>>24))
+	}
+	t.mu.Lock()
+	t.lastPreset = append([]byte(nil), payload...)
+	t.mu.Unlock()
 	if err := t.writeFrame(Frame{Type: FrameSetConfig, Payload: payload}); err != nil {
 		return fmt.Errorf("serial: init set-config: %w", err)
 	}
@@ -312,9 +335,15 @@ func (t *Transport) writeFrame(f Frame) error {
 		return err
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed {
+		t.mu.Unlock()
 		return ErrSerialClosed
+	}
+	t.mu.Unlock()
+	t.portMu.Lock()
+	defer t.portMu.Unlock()
+	if t.port == nil {
+		return ErrSerialClosed // reconnect in flight
 	}
 	_, err = t.port.Write(encoded)
 	return err
@@ -378,15 +407,59 @@ func (t *Transport) readLoop() {
 			if errors.Is(err, io.EOF) {
 				return
 			}
-			// A read error on a serial port is usually a disconnect.
-			// Signal stop so Receive unblocks.
-			t.mu.Lock()
-			if !t.closed {
-				t.closed = true
-				close(t.stop)
+			// A read error on a serial port is usually a disconnect
+			// (USB re-enumeration after the bridge's wedge/WDT
+			// self-reboot, transient EIO, cable bounce). Without
+			// Reopen we keep the legacy behavior (die + Unblock
+			// Receive). WITH Reopen, retry opening every 3 s forever:
+			// the bridge DOES come back — it self-reboots on wedge
+			// and watchdog now — and a console that turns into a
+			// zombie on the first glitch is not production-grade.
+			if t.reopen == nil {
+				t.mu.Lock()
+				if !t.closed {
+					t.closed = true
+					close(t.stop)
+				}
+				t.mu.Unlock()
+				return
 			}
-			t.mu.Unlock()
-			return
+			t.portMu.Lock()
+			if t.port != nil {
+				_ = t.port.Close()
+				t.port = nil
+			}
+			t.portMu.Unlock()
+			for {
+				select {
+				case <-t.stop:
+					return
+				case <-time.After(3 * time.Second):
+				}
+				p, err := t.reopen()
+				if err != nil {
+					continue // bridge not back yet
+				}
+				t.portMu.Lock()
+				t.port = p
+				t.portMu.Unlock()
+				// Fresh bridge: it forgot everything. Re-push
+				// preset + verbose so the link is usable again
+				// without restarting tetherd.
+				t.mu.Lock()
+				pre := t.lastPreset
+				verb := t.verboseOn
+				t.mu.Unlock()
+				if len(pre) > 0 {
+					_ = t.writeFrame(Frame{Type: FrameSetConfig, Payload: pre})
+				}
+				v := byte(0)
+				if verb {
+					v = 1
+				}
+				_ = t.writeFrame(Frame{Type: FrameVerbose, Payload: []byte{v}})
+				break
+			}
 		}
 	}
 }
@@ -478,6 +551,7 @@ func encodeSetConfigPayload(preset radio.Preset) ([]byte, error) {
 		byte(preset.TxPowerDbm),
 		preset.SyncWord,
 	}
+
 	if preset.FrequencyHz >= 150_000_000 && preset.FrequencyHz <= 960_000_000 {
 		f := preset.FrequencyHz
 		payload = append(payload, byte(f), byte(f>>8), byte(f>>16), byte(f>>24))

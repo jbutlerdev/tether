@@ -45,11 +45,17 @@ enum class CodingRate : uint8_t {
 };
 
 struct Preset {
+  // Boot default = the AIR-PROVEN profile (the one that has produced
+  // every real hit in this lab: SF11 / BW250 / CR 4/5 / sync 0x2B —
+  // Meshtastic-style, "n" console profile). The BW125/CR4:8/F3
+  // tether defaults have never produced a single preamble lock on
+  // either SX1261 board, so shipping them as boot defaults only
+  // guarantees a deaf handheld until someone presses 'n'.
   SpreadFactor spread_factor = SpreadFactor::kSF11;
-  BandwidthHz bandwidth_hz = BandwidthHz::k125kHz;
-  CodingRate coding_rate = CodingRate::k4_8;
+  BandwidthHz bandwidth_hz = BandwidthHz::k250kHz;
+  CodingRate coding_rate = CodingRate::k4_5;
   int8_t tx_power_dbm = 20;
-  uint8_t sync_word = 0xF3;
+  uint8_t sync_word = 0x2B;
 
   static Preset Default() { return Preset{}; }
 };

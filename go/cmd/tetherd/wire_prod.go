@@ -71,6 +71,15 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	} else {
 		transport := serial.NewTransport(serial.TransportConfig{
 			Port: port,
+			// Auto-reconnect: the bridge now self-reboots (wedge
+			// watchdog / WDT1), which re-enumerates its USB CDC
+			// and read-errors the transport. Reopen keeps the
+			// console alive across those reboots and re-pushes
+			// the radio preset, so no tetherd restart is needed.
+			Reopen: func() (serial.Port, error) {
+				return serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud)
+			},
+
 			LogHandler: func(line string) {
 				logger.Info("bridge", "log", line)
 			},

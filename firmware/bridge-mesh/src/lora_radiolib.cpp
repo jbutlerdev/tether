@@ -31,6 +31,21 @@ extern int16_t g_begin_st;
 extern int16_t g_tcxo_st;
 extern uint8_t (*g_probe_reg)(uint32_t);
 extern uint8_t (*g_probe_status)();
+
+// Full transceiver recovery: a hard RST pulse is NOT enough once the
+// SX1261 gets into its frozen RF state — the chip often stays SPI-dead
+// (ver=ff, commands -2) across RST. Pin 37 is SX126X_POWER_EN (the
+// transceiver's own 3V3 rail enable, meshtastic variant.h); toggling
+// it is a real power-on reset of the radio. 34 = PIN_3V3_EN (carrier
+// rail) is left alone: cutting it also kills the MCU's sense rails.
+static void RadioPowerCycle() {
+  pinMode(37, OUTPUT);
+  digitalWrite(37, LOW);
+  delay(50);
+  digitalWrite(37, HIGH);
+  delay(100);  // rail settle + chip POR
+}
+
 namespace tether::bridge { class RadioLibBackend; }
 static tether::bridge::RadioLibBackend* g_self = nullptr;
 static uint8_t probe_status_impl();  // defined after the class
@@ -148,7 +163,9 @@ public:
       // afterwards so the datarate change takes in receive mode.
       int s_bw = radio_.setBandwidth((float)preset.bandwidth_hz / 1000.0f);
       int s_sf = radio_.setSpreadingFactor((uint8_t)preset.spread_factor);
-      int s_cr = radio_.setCodingRate((uint8_t)preset.coding_rate, true);
+      // false = plain LoRa CR-4 map (TRAP #11: true selects the
+    // LR-FHSS interleave codebook — deafens plain-LoRa peers).
+    int s_cr = radio_.setCodingRate((uint8_t)preset.coding_rate, false);
       int s_sy = radio_.setSyncWord((uint8_t)preset.sync_word);
       int s_pw = radio_.setOutputPower(clamped.tx_power_dbm);
       int s_fr = radio_.setFrequencyRaw(freq_mhz_);
@@ -329,7 +346,9 @@ public:
     // stuck chip: RST (POR) + full bring-up replay. The radio task
     // re-sends the chunk on its own ACK timeout.
     if (st == RADIOLIB_ERR_NONE && el < 500) {
-      Serial.println("[BR] PHANTOM TX: rst+full reinit");
+      Serial.println("[BR] PHANTOM TX: power-cycle+rst+reinit");
+      RadioPowerCycle();
+      SPI.end(); delay(2); SPI.begin();
       g_tx_phantom++;
       pinMode(38, OUTPUT);
       digitalWrite(38, LOW); delayMicroseconds(300);
@@ -379,6 +398,9 @@ public:
         pinMode(38, OUTPUT);
         digitalWrite(38, LOW); delayMicroseconds(300);
         digitalWrite(38, HIGH); delay(10);
+        SPI.end(); delay(2); SPI.begin();  // SPIM re-init: must pair
+                      // end()+begin() (begin() alone on a started SPIM
+                      // deadlocks nrfx — observed 2026-11-30 hang)
         begun_ = false;
         rx_armed_ = false;
         Configure(preset_);
@@ -410,6 +432,8 @@ public:
             // HIGH here as a "rail re-assert"; 37 is the FEM RXEN, and
             // static-driving it fights RadioLib's per-direction
             // setRfSwitchState() — removed. The reset pulse alone is safe.
+            RadioPowerCycle();  // real POR on the rail: RST alone
+                                // often leaves the frozen chip SPI-dead
             pinMode(38, OUTPUT);
             digitalWrite(38, LOW); delayMicroseconds(300);
             digitalWrite(38, HIGH); delay(10);
