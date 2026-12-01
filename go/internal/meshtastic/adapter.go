@@ -13,6 +13,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"strings"
 	"time"
 
 	mtproto "github.com/jbutlerdev/tether/go/internal/meshtastic/mtproto"
@@ -65,6 +67,14 @@ func NewBridge(cfg BridgeCfg) (*Bridge, error) {
 	b := &Bridge{cfg: cfg, pkts: make(chan Packet, 32)}
 	b.client = New(Config{
 		OpenPort: func() (Port, error) {
+			// "tcp://host:port" reaches a networked node (e.g. the
+			// meshzerod Pi at :4403): the TCP API speaks the exact
+			// same StreamAPI framing as the serial console, so the
+			// only difference is how we get a byte pipe — and no
+			// DTR wake dance.
+			if hostport := strings.TrimPrefix(cfg.Port, "tcp://"); hostport != cfg.Port {
+				return net.DialTimeout("tcp", hostport, 5*time.Second)
+			}
 			p, err := serial.OpenSerialPort(cfg.Port, cfg.Baud)
 			if err != nil {
 				return nil, err
@@ -159,18 +169,57 @@ func (b *Bridge) SetChannel(ctx context.Context, ch radio.Channel) error { retur
 // Close is idempotent; the client loop stops when the port closes.
 func (b *Bridge) Close() error { return nil }
 
+// LastRx returns the instant any FromRadio frame arrived from the
+// attached node (zero if never): the Meshtastic-mode analogue of the
+// legacy transport's last-frame heartbeat.
+func (b *Bridge) LastRx() time.Time {
+	_, _, t := b.client.MyNode()
+	return t
+}
+
 // RadioNodes converts the node DB for the web console.
 func (b *Bridge) RadioNodes(stale time.Duration) []webui.RadioNode {
 	now := b.cfg.Now()
 	out := []webui.RadioNode{}
+	myNum, _, _ := b.client.MyNode()
 	for _, n := range b.client.Nodes() {
+		heard := n.LastHeard
+		if ls := b.client.LastSeen(n.Num); ls.After(heard) {
+			heard = ls
+		}
+		alive := !heard.IsZero() && now.Sub(heard) <= stale
+		if n.Num == myNum && b.client.Connected() {
+			// The attached node itself: the live serial session is
+			// the heartbeat; it never originates packets to itself.
+			alive = true
+			if heard.IsZero() {
+				heard = now
+			}
+		}
 		rn := webui.RadioNode{
 			Num: n.Num, Name: n.LongName, Short: n.ShortName,
 			SNR: n.SNR, Battery: n.Battery, Lat: n.Lat, Lon: n.Lon,
-			LastHeard: n.LastHeard,
-			Alive:     !n.LastHeard.IsZero() && now.Sub(n.LastHeard) <= stale,
+			LastHeard: heard,
+			Alive:     alive,
 		}
 		out = append(out, rn)
+	}
+	// The attached node itself never appears in Nodes() (self-filter);
+	// synthesize it: the live serial session is its heartbeat.
+	if myNum != 0 && b.client.Connected() {
+		rec, _ := b.client.NodeByNum(myNum)
+		heard := rec.LastHeard
+		if ls := b.client.LastSeen(myNum); ls.After(heard) {
+			heard = ls
+		}
+		if heard.IsZero() {
+			heard = now
+		}
+		out = append(out, webui.RadioNode{
+			Num: myNum, Name: rec.LongName, Short: rec.ShortName,
+			SNR: rec.SNR, Battery: rec.Battery, Lat: rec.Lat, Lon: rec.Lon,
+			LastHeard: heard, Alive: true,
+		})
 	}
 	return out
 }

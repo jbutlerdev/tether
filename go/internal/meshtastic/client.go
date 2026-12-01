@@ -74,9 +74,15 @@ type Config struct {
 type Client struct {
 	cfg Config
 
-	mu        sync.Mutex
-	port      Port
-	nodes     map[uint32]*NodeRecord
+	mu    sync.Mutex
+	port  Port
+	nodes map[uint32]*NodeRecord
+	// lastSeen records when we overheard any over-the-air packet
+	// originated by a node (even encrypted ones, which carry no
+	// payload we could act on — their mere decoding is proof of
+	// life). Meshtastic firmware does not persist last_heard in
+	// the nodedb dump, so this is the only liveness signal.
+	lastSeen  map[uint32]time.Time
 	myNodeNum uint32
 	configOK  bool
 	lastRx    time.Time
@@ -92,7 +98,7 @@ func New(cfg Config) *Client {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Client{cfg: cfg, nodes: map[uint32]*NodeRecord{}}
+	return &Client{cfg: cfg, nodes: map[uint32]*NodeRecord{}, lastSeen: map[uint32]time.Time{}}
 }
 
 // Start runs the connect/read loop until ctx is cancelled. onPacket
@@ -196,6 +202,9 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 		c.configOK = true
 	case *mtproto.FromRadio_Packet:
 		p := k.Packet
+		if f := p.GetFrom(); f != 0 {
+			c.lastSeen[f] = c.cfg.Now()
+		}
 		if dec := p.GetDecoded(); dec != nil && cb != nil {
 			pk := Packet{
 				From:    p.GetFrom(),
@@ -358,8 +367,35 @@ func (c *Client) Nodes() []NodeRecord {
 	return out
 }
 
+// NodeByNum returns the raw nodedb record for num, including the
+// attached node itself (which Nodes() deliberately omits).
+func (c *Client) NodeByNum(num uint32) (NodeRecord, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r, ok := c.nodes[num]; ok {
+		return *r, true
+	}
+	return NodeRecord{}, false
+}
+
 // MyNode reports the locally-attached node's number, whether the
 // config handshake completed, and the last FromRadio activity.
+// LastSeen returns the instant we last overheard an over-the-air
+// packet originated by num, or the zero time if never.
+func (c *Client) LastSeen(num uint32) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastSeen[num]
+}
+
+// Connected reports a live serial session that completed its config
+// handshake with the node.
+func (c *Client) Connected() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.port != nil && c.configOK
+}
+
 func (c *Client) MyNode() (num uint32, configOK bool, lastRx time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

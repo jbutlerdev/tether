@@ -8,6 +8,7 @@ import (
 
 	mtproto "github.com/jbutlerdev/tether/go/internal/meshtastic/mtproto"
 	mtradio "github.com/jbutlerdev/tether/go/internal/radio"
+	"github.com/jbutlerdev/tether/go/internal/webui"
 	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -181,4 +182,55 @@ func mustMarshalEnv(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestBridgeLivenessHeartbeats(t *testing.T) {
+	now := time.Unix(7000, 0)
+	fn := handshakedFake() // my_info(0xAA) + config_complete
+	b := &Bridge{
+		cfg:    BridgeCfg{Port: "x", Now: func() time.Time { return now }},
+		pkts:   make(chan Packet, 8),
+		client: New(Config{OpenPort: func() (Port, error) { return fn, nil }, Now: func() time.Time { return now }}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := b.Init(ctx, mtradio.Preset{}); err != nil {
+		t.Fatal(err)
+	}
+	// Nodedb dump WITHOUT last_heard (as modern firmware sends), plus
+	// an encrypted (undecodable) packet from the peer: the liveness
+	// signal must come from observing the packet, not the DB.
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_NodeInfo{
+		NodeInfo: &mtproto.NodeInfo{Num: 0xAA, User: &mtproto.User{LongName: "Tether Bridge"}}}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_NodeInfo{
+		NodeInfo: &mtproto.NodeInfo{Num: 0x42, User: &mtproto.User{LongName: "Tether MVS"}}}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_Packet{
+		Packet: &mtproto.MeshPacket{From: 0x42, To: 0xFFFFFFFF}}})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for b.client.LastSeen(0x42).IsZero() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if b.client.LastSeen(0x42).IsZero() {
+		t.Fatal("encrypted packet did not register as liveness")
+	}
+	if b.LastRx().IsZero() {
+		t.Fatal("LastRx zero after session traffic")
+	}
+
+	nodes := map[uint32]webui.RadioNode{}
+	for _, n := range b.RadioNodes(10 * time.Minute) {
+		nodes[n.Num] = n
+	}
+	mvs, ok := nodes[0x42]
+	if !ok || !mvs.Alive {
+		t.Fatalf("peer not alive from observed packets: %+v", nodes[0x42])
+	}
+	if !mvs.LastHeard.Equal(now) {
+		t.Fatalf("peer last_heard = %v, want %v", mvs.LastHeard, now)
+	}
+	bridge, ok := nodes[0xAA]
+	if !ok || !bridge.Alive {
+		t.Fatalf("attached node not alive while session connected: %+v", nodes[0xAA])
+	}
 }

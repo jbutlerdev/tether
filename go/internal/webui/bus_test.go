@@ -146,3 +146,21 @@ func TestBusSetNodesRoundTrip(t *testing.T) {
 		t.Error("Snapshot leaked the internal nodes slice")
 	}
 }
+
+func TestBusSetBridgeHeartbeat(t *testing.T) {
+	b := NewBus(0, 0)
+	t1 := time.Now()
+	b.SetBridgeHeartbeat(t1)
+	if !b.Snapshot().Bridge.LastFrameAt.Equal(t1) {
+		t.Fatalf("heartbeat not recorded: %v", b.Snapshot().Bridge.LastFrameAt)
+	}
+	b.SetBridgeHeartbeat(t1.Add(-time.Hour)) // never rewinds
+	if !b.Snapshot().Bridge.LastFrameAt.Equal(t1) {
+		t.Fatal("heartbeat rewound")
+	}
+	b.SetBridgeError("/dev/x", "boom")
+	b.SetBridgeHeartbeat(time.Now()) // faulted: stays dead
+	if b.Snapshot().Bridge.Connected {
+		t.Fatal("heartbeat resurrected faulted bridge")
+	}
+}

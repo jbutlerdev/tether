@@ -110,12 +110,12 @@ type Node struct {
 
 // Snapshot is the full JSON payload served by GET /api/state.
 type Snapshot struct {
-	Now       time.Time   `json:"now"`
-	StartedAt time.Time   `json:"started_at"`
-	Bridge    BridgeState `json:"bridge"`
-	M5        M5State     `json:"m5"`
-	STT       STTState    `json:"stt"`
-	Nodes     []Node      `json:"nodes"`
+	Now        time.Time   `json:"now"`
+	StartedAt  time.Time   `json:"started_at"`
+	Bridge     BridgeState `json:"bridge"`
+	M5         M5State     `json:"m5"`
+	STT        STTState    `json:"stt"`
+	Nodes      []Node      `json:"nodes"`
 	RadioNodes []RadioNode `json:"radio_nodes,omitempty"`
 	// TilesURL is the Leaflet tile template the map should use:
 	// "/tiles/{z}/{x}/{y}.png" when an on-disk OSM cache is
@@ -189,13 +189,25 @@ func (b *Bus) SetNodes(nodes []Node) {
 	defer b.mu.Unlock()
 	b.nodes = append([]Node(nil), nodes...)
 }
+
+// SetBridgeHeartbeat records serial-API liveness from the Meshtastic
+// client: in [meshtastic] mode there is no legacy frame protocol, so
+// without this the console would report a perfectly healthy bridge as
+// idle forever. Never rewinds, never resurrects a faulted bridge.
+func (b *Bus) SetBridgeHeartbeat(at time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.bridgeFault && at.After(b.bridge.LastFrameAt) {
+		b.bridge.LastFrameAt = at
+	}
+}
+
 // SetRadioNodes replaces the live Meshtastic node view.
 func (b *Bus) SetRadioNodes(nodes []RadioNode) {
 	b.mu.Lock()
 	b.radioNodes = nodes
 	b.mu.Unlock()
 }
-
 
 // RecordBridgeSend records one outbound frame handed to the bridge.
 func (b *Bus) RecordBridgeSend(err error) {

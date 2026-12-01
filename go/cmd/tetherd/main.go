@@ -488,6 +488,9 @@ func (d *Daemon) runMeshtasticTicker(ctx context.Context) error {
 		case <-t.C:
 			nodes := DaemonMeshtastic.RadioNodes(10 * time.Minute)
 			d.bus.SetRadioNodes(nodes)
+			if t := DaemonMeshtastic.LastRx(); !t.IsZero() {
+				d.bus.SetBridgeHeartbeat(t)
+			}
 			want := strings.ToLower(d.cfg.Meshtastic.M5Name)
 			if want == "" {
 				continue
