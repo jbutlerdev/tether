@@ -69,6 +69,7 @@ func NewBridge(cfg BridgeCfg) (*Bridge, error) {
 			if err != nil {
 				return nil, err
 			}
+			wakeConsole(p)
 			return p, nil
 		},
 		Now: cfg.Now,
@@ -175,3 +176,25 @@ func (b *Bridge) RadioNodes(stale time.Duration) []webui.RadioNode {
 }
 
 var _ radio.Radio = (*Bridge)(nil)
+
+// wakeConsole primes the esp32-s3 USB-Serial-JTAG console the Meshtastic
+// esp32 builds enumerate their PhoneAPI on: RX is only serviced after a
+// DTR *edge* following open (a static DTR-high open silently drops
+// ToRadio frames — empirically pinned down on the T3-S3 MVS; the nrf52
+// bridge console does not need this). Ports without modem-control
+// support (loopback, tests) skip it.
+func wakeConsole(p Port) {
+	type dtrSetter interface {
+		SetDTR(bool) error
+		SetRTS(bool) error
+	}
+	ds, ok := p.(dtrSetter)
+	if !ok {
+		return
+	}
+	_ = ds.SetRTS(false) // RTS = EN on this peripheral: never hold it
+	_ = ds.SetDTR(false)
+	time.Sleep(60 * time.Millisecond)
+	_ = ds.SetDTR(true)
+	time.Sleep(20 * time.Millisecond)
+}

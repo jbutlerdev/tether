@@ -290,6 +290,30 @@ func (c *Client) SendRaw(to uint32, portnum mtproto.PortNum, payload []byte) err
 	}}})
 }
 
+// SendAdmin delivers an AdminMessage to node (use MyNode()'s num to
+// configure the locally-attached node over its own serial console).
+func (c *Client) SendAdmin(to uint32, am *mtproto.AdminMessage) error {
+	c.mu.Lock()
+	p := c.port
+	c.mu.Unlock()
+	if p == nil {
+		return errors.New("meshtastic: not connected")
+	}
+	blob, err := proto.Marshal(am)
+	if err != nil {
+		return err
+	}
+	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
+		To:       to,
+		WantAck:  true,
+		Priority: mtproto.MeshPacket_RELIABLE,
+		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+			Portnum: mtproto.PortNum_ADMIN_APP,
+			Payload: blob,
+		}},
+	}}})
+}
+
 // NameFor returns the long name (falling back to short, then hex of
 // the node number) from the node DB.
 func (c *Client) NameFor(num uint32) string {
