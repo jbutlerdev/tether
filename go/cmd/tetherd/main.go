@@ -279,7 +279,14 @@ func errString(err error) string {
 func (d *Daemon) handleUplink(msg *radio.IncomingMessage) {
 	d.logger.Info("tetherd: uplink message complete",
 		"msg_id", msg.MessageID, "payload", len(msg.Payload),
-		"audio_kind", msg.AudioKind.String())
+		"audio_kind", msg.AudioKind.String(), "sender", msg.SenderID)
+	if d.bus != nil {
+		// Console heartbeat: this IS the "heard from the LilyGo"
+		// signal — the M5 pill goes online for M5_ONLINE_S seconds
+		// on every reassembled uplink (the 30 s beacon keeps it lit
+		// unattended; a real PTT take lights it too).
+		d.bus.RecordM5Envelope(msg.AudioKind.String(), msg.SenderID)
+	}
 	if os.Getenv("TETHERD_DUMP_OPUS") != "" {
 		fn := fmt.Sprintf("/tmp/tetherd-capture-%d.opus", msg.MessageID)
 		_ = os.WriteFile(fn, msg.Payload, 0o644)

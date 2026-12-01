@@ -109,6 +109,8 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		} else {
 			bridge = transport
 			bridgeCleanup = func() { transport.Close() }
+			// NOTE: bus.SetBridgeConnected(true) is called from
+			// Daemon.Run (the bus is created after wiring).
 			// Console-liveness heartbeat: kPing every 5 s. Pong
 			// silence >15 s logs a wedge warning here; the firmware
 			// self-reboots at 30 s of frame silence (the reboot is

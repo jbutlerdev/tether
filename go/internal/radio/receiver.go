@@ -40,6 +40,9 @@ type IncomingMessage struct {
 	Payload        []byte
 	AudioKind      protocolpb.AudioKind
 	CompletedAt    time.Time
+	// SenderID is the wire sender of the chunks (M5 = 0x0001); the
+	// console uses it to attribute "heard from the handheld".
+	SenderID uint32
 }
 
 // OutgoingAck is a partial-state ack the Receiver hands to OnAck
@@ -125,12 +128,21 @@ func NewReceiver(r Radio, opts ...ReceiverOption) *Receiver {
 // buffer. Keyed externally by messageKey.
 type reassemblyState struct {
 	convID    []byte
+	senderID  uint32
 	messageID uint32
 	totalSeqs uint32
 	chunks    []*protocolpb.Envelope
 	bitmap    *protocol.AckBitmap
 	firstSeen time.Time
 	audioKind protocolpb.AudioKind
+}
+
+// senderOf extracts the wire sender id (0 when absent).
+func senderOf(env *protocolpb.Envelope) uint32 {
+	if env.SenderId != nil {
+		return env.SenderId.Value
+	}
+	return 0
 }
 
 func messageKey(convID []byte, messageID uint32) string {
@@ -212,6 +224,7 @@ func (r *Receiver) handleDataEnvelope(ctx context.Context, states map[string]*re
 		if !ok {
 			st = &reassemblyState{
 				convID:    bytes.Clone(env.ConversationId),
+				senderID:  senderOf(env),
 				messageID: env.MessageId,
 				bitmap:    &protocol.AckBitmap{},
 				firstSeen: time.Now(),
@@ -229,6 +242,7 @@ func (r *Receiver) handleDataEnvelope(ctx context.Context, states map[string]*re
 	if !ok {
 		st = &reassemblyState{
 			convID:    bytes.Clone(env.ConversationId),
+			senderID:  senderOf(env),
 			messageID: env.MessageId,
 			bitmap:    &protocol.AckBitmap{},
 			firstSeen: time.Now(),
@@ -326,6 +340,7 @@ func (r *Receiver) emitMessage(_ context.Context, states map[string]*reassemblyS
 		Payload:        payload,
 		AudioKind:      st.audioKind,
 		CompletedAt:    time.Now(),
+		SenderID:       st.senderID,
 	})
 	delete(states, key)
 }
