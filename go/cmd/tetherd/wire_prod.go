@@ -90,7 +90,7 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 			defer cancel()
 			return transport.Send(ctx, env)
 		}
-		if err := transport.Init(context.Background(), defaultPreset()); err != nil {
+		if err := transport.Init(context.Background(), defaultPresetFor(cfg)); err != nil {
 			logger.Warn("tetherd: serial transport init failed, using loopback", "err", err)
 			bridgeErr = fmt.Sprintf("serial %s: transport init: %v", cfg.Serial.Port, err)
 			port.Close()
@@ -100,6 +100,17 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		} else {
 			bridge = transport
 			bridgeCleanup = func() { transport.Close() }
+			// Console-liveness heartbeat: kPing every 5 s. Pong
+			// silence >15 s logs a wedge warning here; the firmware
+			// self-reboots at 30 s of frame silence (the reboot is
+			// the recovery — tetherd keeps the port and resumes on
+			// the fresh enumeration).
+			transport.StartHeartbeat()
+			if cfg.Serial.Verbose {
+				if err := transport.SetVerbose(true); err != nil {
+					logger.Warn("tetherd: kVerbose send failed", "err", err)
+				}
+			}
 		}
 	}
 
@@ -200,15 +211,39 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 
 // defaultPreset returns the LoRa preset (SF11/BW125/CR4/8, 20 dBm,
 // sync 0xF3 — research.md §6.1).
-func defaultPreset() radio.Preset {
-	return radio.Preset{
+func defaultPresetFor(cfg *Config) radio.Preset {
+	p := radio.Preset{
 		SpreadingFactor: 11,
 		BandwidthHz:     125000,
 		CodingRate:      8,
 		TxPowerDbm:      20,
 		SyncWord:        0xF3,
 	}
+	if cfg != nil {
+		if cfg.Radio.SF >= 7 && cfg.Radio.SF <= 12 {
+			p.SpreadingFactor = uint8(cfg.Radio.SF)
+		}
+		switch cfg.Radio.Bandwidth {
+		case 125000, 250000, 500000:
+			p.BandwidthHz = uint32(cfg.Radio.Bandwidth)
+		}
+		if cfg.Radio.CR >= 5 && cfg.Radio.CR <= 8 {
+			p.CodingRate = uint8(cfg.Radio.CR)
+		}
+		if cfg.Radio.Sync != 0 {
+			p.SyncWord = uint8(cfg.Radio.Sync)
+		}
+		if cfg.Radio.FrequencyHz >= 150_000_000 && cfg.Radio.FrequencyHz <= 960_000_000 {
+			p.FrequencyHz = uint32(cfg.Radio.FrequencyHz)
+		}
+		if cfg.Radio.FrequencyHz >= 150_000_000 && cfg.Radio.FrequencyHz <= 960_000_000 {
+			p.FrequencyHz = uint32(cfg.Radio.FrequencyHz)
+		}
+	}
+	return p
 }
+
+func defaultPreset() radio.Preset { return defaultPresetFor(nil) }
 
 // Codec factory (build-tag dispatched).
 

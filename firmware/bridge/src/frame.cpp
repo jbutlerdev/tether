@@ -60,7 +60,7 @@ std::vector<uint8_t> EncodeFrame(const Frame &f) {
   return out;
 }
 
-std::optional<Frame> DecodeFrame(std::span<const uint8_t> bytes) {
+std::optional<Frame> DecodeFrame(tether::span<const uint8_t> bytes) {
   if (bytes.size() < kHeaderSize + kFooterSize) {
     return std::nullopt;
   }
@@ -95,7 +95,7 @@ std::optional<Frame> DecodeFrame(std::span<const uint8_t> bytes) {
   return f;
 }
 
-void FrameDecoder::Feed(std::span<const uint8_t> bytes) {
+void FrameDecoder::Feed(tether::span<const uint8_t> bytes) {
   scratch_.insert(scratch_.end(), bytes.begin(), bytes.end());
 }
 

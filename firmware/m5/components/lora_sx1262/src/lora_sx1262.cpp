@@ -102,6 +102,7 @@ public:
                                       /*busy=*/kPinSx1262Busy))) {}
 
   void Configure(const Preset &preset) override {
+    last_preset_ = preset;  // for busy-stuck reset+reinit recovery
     if (begun_) {
       // begin() is once-per-power-cycle. A second begin() hard-resets
       // the chip mid-RX and permanently desyncs its command engine
@@ -230,6 +231,27 @@ module_->setCodingRate(static_cast<uint8_t>(preset.coding_rate), false);
                (double)module_->getRSSI());
     }
     if (!rx_armed_) {
+      // BUSY GATE (see bridge lora_radiolib.cpp for the full story):
+      // startReceive while SX1261 asserts BUSY hard-locks the chip
+      // (hits=0 + RSSI floor + permanent deafness within minutes of
+      // boot, on both boards). Wait for BUSY to clear; a stuck-BUSY
+      // chip is dead -> RST pulse + full re-init.
+      uint32_t t0 = (uint32_t)(esp_timer_get_time() / 1000);
+      while (gpio_get_level(static_cast<gpio_num_t>(kPinSx1262Busy)) == 1) {
+        if ((uint32_t)(esp_timer_get_time() / 1000) - t0 > 1000) break;
+        vTaskDelay(pdMS_TO_TICKS(1));
+      }
+      if (gpio_get_level(static_cast<gpio_num_t>(kPinSx1262Busy)) == 1) {
+        ESP_LOGW("tether.lora", "busy-stuck: reset+reinit");
+        gpio_set_level(static_cast<gpio_num_t>(kPinSx1262Reset), 0);
+        esp_rom_delay_us(300);
+        gpio_set_level(static_cast<gpio_num_t>(kPinSx1262Reset), 1);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        begun_ = false;
+        rx_armed_ = false;
+        Configure(last_preset_);
+        return std::nullopt;
+      }
       int16_t s = module_->startReceive(); // RX_TIMEOUT_INF, DIO1 on rx-complete
       if (s != RADIOLIB_ERR_NONE) {
         static int16_t s_last = 0;
@@ -304,6 +326,7 @@ private:
   std::unique_ptr<EspHal> hal_;
   std::unique_ptr<SX1261Tether> module_;
   bool begun_ = false;  // full begin() done this power cycle?
+  Preset last_preset_;  // most recent Configure() args (reinit replay)
   float freq_mhz_ = kDefaultFreqMhz;
 };
 

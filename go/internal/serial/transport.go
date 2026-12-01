@@ -29,7 +29,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"os"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -84,6 +88,87 @@ type Transport struct {
 	// curCh tracks the current channel for SetChannel (single channel
 	// for v1; stored for future frequency-hopping support).
 	curCh uint8
+
+	// Heartbeat / console-wedge detection (2026-11-30 USB wedge).
+	// lastPongNano = unix nano of the last kPong; wedgeWarned guards
+	// the once-per-outage warning.
+	lastPongNano atomic.Int64
+	wedgeWarned  atomic.Bool
+	// pongGraceNano: don't evaluate wedge until pings have been in
+	// flight for a while (first pong arms evaluation).
+	armed atomic.Bool
+
+	pongMu sync.Mutex
+	pong   *PongInfo
+}
+
+// PongInfo is the health snapshot carried by a kPong frame.
+type PongInfo struct {
+	UptimeMs   uint32
+	Ready      bool
+	RxCalls    uint32
+	RxHits     uint32
+	RstPulses  uint32
+	ReceivedAt time.Time
+}
+
+// LastPong returns the most recent heartbeat reply (nil if none).
+func (t *Transport) LastPong() *PongInfo {
+	t.pongMu.Lock()
+	defer t.pongMu.Unlock()
+	return t.pong
+}
+
+// HeartbeatInterval is how often StartHeartbeat pings the bridge.
+// Must stay well under the firmware's 30 s console-wedge watchdog.
+const HeartbeatInterval = 5 * time.Second
+
+// StartHeartbeat begins the kPing heartbeat and wedge observation.
+// It stops when the transport is closed. The first successful pong
+// arms the wedge detector; from then on, >15 s of pong silence logs a
+// console-wedge warning (the firmware logs + self-reboots at 30 s of
+// frame silence; the host recovers by reconnecting after the reboot).
+func (t *Transport) StartHeartbeat() {
+	go func() {
+		var seq uint32
+		tick := time.NewTicker(HeartbeatInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-t.stop:
+				return
+			case <-tick.C:
+			}
+			seq++
+			p := []byte{byte(seq), byte(seq >> 8), byte(seq >> 16), byte(seq >> 24)}
+			if err := t.writeFrame(Frame{Type: FramePing, Payload: p}); err != nil {
+				continue // port issues surface via other paths
+			}
+			last := t.lastPongNano.Load()
+			if last == 0 {
+				continue // not armed yet: no pong ever seen
+			}
+			if time.Since(time.Unix(0, last)) > 15*time.Second {
+				if t.wedgeWarned.CompareAndSwap(false, true) {
+					log.Printf("TETHER bridge wedge suspected: no kPong for >15s "+
+						"(CDC OUT stall); awaiting bridge self-reboot seq=%d", seq)
+				}
+			} else {
+				t.wedgeWarned.Store(false)
+			}
+		}
+	}()
+}
+
+// SetVerbose toggles the bridge's diagnostic printf firehose. Off in
+// production: the printf storm starves TinyUSB OUT servicing on the
+// nRF52840 cooperative loop (the wedge class we are eliminating).
+func (t *Transport) SetVerbose(on bool) error {
+	v := byte(0)
+	if on {
+		v = 1
+	}
+	return t.writeFrame(Frame{Type: FrameVerbose, Payload: []byte{v}})
 }
 
 // NewTransport wraps a serial port as a radio.Radio. Call Init() to
@@ -315,7 +400,14 @@ func (t *Transport) handleFrame(f Frame) {
 			// A corrupt air packet — drop it. The bridge should have
 			// already checked the LoRa CRC, but the 34-byte header
 			// CRC is a second line of defense.
+			if os.Getenv("TETHERD_DUMP_RX") != "" {
+				log.Printf("TETHER rx-frame decode-fail err=%v len=%d hex=% x",
+					err, len(f.Payload), f.Payload)
+			}
 			return
+		}
+		if os.Getenv("TETHERD_DUMP_RX") != "" {
+			log.Printf("TETHER rx-frame ok kind=%v len=%d", env.MsgType, len(f.Payload))
 		}
 		clone := proto.Clone(env).(*protocolpb.Envelope)
 		select {
@@ -334,6 +426,23 @@ func (t *Transport) handleFrame(f Frame) {
 		if t.cadHandler != nil && len(f.Payload) > 0 {
 			t.cadHandler(f.Payload[0] != 0)
 		}
+	case FramePong:
+		// Heartbeat reply: stamp liveness + decode the health
+		// snapshot (16 bytes; tolerate shorter payloads).
+		t.lastPongNano.Store(time.Now().UnixNano())
+		t.wedgeWarned.Store(false)
+		info := &PongInfo{ReceivedAt: time.Now()}
+		if len(f.Payload) >= 14 {
+			p := f.Payload
+			info.UptimeMs = uint32(p[0]) | uint32(p[1])<<8 | uint32(p[2])<<16 | uint32(p[3])<<24
+			info.Ready = p[4] != 0
+			info.RxCalls = uint32(p[5]) | uint32(p[6])<<8 | uint32(p[7])<<16 | uint32(p[8])<<24
+			info.RxHits = uint32(p[9]) | uint32(p[10])<<8 | uint32(p[11])<<16 | uint32(p[12])<<24
+			info.RstPulses = uint32(p[13]) | uint32(p[14])<<8 | uint32(p[15])<<16
+		}
+		t.pongMu.Lock()
+		t.pong = info
+		t.pongMu.Unlock()
 	case FrameLog:
 		if t.logHandler != nil {
 			t.logHandler(string(f.Payload))
@@ -368,6 +477,10 @@ func encodeSetConfigPayload(preset radio.Preset) ([]byte, error) {
 		preset.CodingRate,
 		byte(preset.TxPowerDbm),
 		preset.SyncWord,
+	}
+	if preset.FrequencyHz >= 150_000_000 && preset.FrequencyHz <= 960_000_000 {
+		f := preset.FrequencyHz
+		payload = append(payload, byte(f), byte(f>>8), byte(f>>16), byte(f>>24))
 	}
 	return payload, nil
 }

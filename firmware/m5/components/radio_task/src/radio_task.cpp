@@ -42,7 +42,7 @@ namespace tether::m5 {
 
 namespace {
 constexpr char kTag[] = "tether.radio";
-constexpr int kMaxRetransmits = 5;
+constexpr int kMaxRetransmits = 15;
 constexpr int kStartRepeats = 3;
 constexpr int kEndRepeats = 2;
 // kStepPeriodMs is the task loop period (see RadioTaskEntry in
@@ -106,6 +106,7 @@ void RadioTask::StartSending() {
   next_expected_ = 0;
   acked_bitmap_ = 0;
   retransmits_left_ = kMaxRetransmits;
+  retr_chunk_ = -1;
   start_repeats_remaining_ = kStartRepeats;
   pending_chunk_ = -1;
   state_ = RadioState::kSendingStart;
@@ -524,6 +525,19 @@ void RadioTask::TryCompleteRx(RxMessage &rx, const Header &hdr) {
 }
 
 bool RadioTask::Step() {
+  // STATE TRACE: name every sender state change on-target (the
+  // 2026-11-30 "TX call#1 then eternal silence" deadlock gave no
+  // hint which state swallowed the message).
+  {
+    static RadioState s_last = state_;
+    static int s_cnt = 0;
+    if (state_ != s_last || (state_ != RadioState::kIdle && (++s_cnt % 500) == 0)) {
+      ESP_LOGW("tether.rt", "STATE %d chunk=%d waits=%d retr_left=%d outbox=%d",
+               (int)state_, (int)pending_chunk_, (int)wait_ticks_left_,
+               (int)retransmits_left_, (int)outbox_.size());
+      s_last = state_;
+    }
+  }
   // Pump the radio: pick up inbound packets (ACKs for our TX, or
   // downlink fragments) before deciding what to transmit.
   PumpRx();
@@ -572,6 +586,17 @@ bool RadioTask::Step() {
       wait_ticks_left_--;
       break;
     }
+    // Per-CHUNK retry budget. kMaxRetransmits used to be a
+    // whole-message allowance (reset only in StartSending): a 45-chunk
+    // voice take at the lab's ~50 % air loss burned the budget around
+    // chunk 10 and the message was silently abandoned (bridge `hits`
+    // froze at 10, no END, no transcript). Each distinct pending chunk
+    // now gets its own budget; a chunk that exhausts it still fails
+    // the message (bounded, no infinite retry).
+    if (retr_chunk_ != pending_chunk_) {
+      retr_chunk_ = pending_chunk_;
+      retransmits_left_ = kMaxRetransmits;
+    }
     retransmits_++;
     retransmits_left_--;
     if (retransmits_left_ < 0) {
@@ -582,6 +607,13 @@ bool RadioTask::Step() {
       break;
     }
     if (pending_chunk_ >= 0) {
+      // Per-CHUNK retry budget. kMaxRetransmits was previously a
+      // whole-message allowance (reset only in StartSending): with a
+      // 45-chunk voice take and the lab's ~50 % air loss the budget
+      // died around chunk 10 and the message was silently abandoned
+      // (hits froze at 10, no END, no transcript). Each chunk now
+      // gets its own kMaxRetransmits; the overall message is still
+      // bounded by kMaxPayloadSize*32 chunks.
       SendChunk(static_cast<uint32_t>(pending_chunk_));
     }
     wait_ticks_left_ = ack_wait_ticks_;

@@ -32,6 +32,7 @@
 #include "serial_link.h"
 
 extern "C" volatile bool g_radio_ready;  // serial_link.cpp
+extern "C" volatile bool g_verbose;    // serial_link.cpp (printf firehose)
 
 int16_t g_begin_st = 999;
 int16_t g_tcxo_st = 999;
@@ -215,6 +216,13 @@ void setup() {
   // and actually SEE the begin()/SPI debug output.
   g_radio_pending = radio;
 
+  // Wedge self-reboot hook: serial_link's host-silence watchdog calls
+  // this when the heartbeat dies (30 s of ping silence = the TinyUSB
+  // CDC OUT endpoint is latched off; only a reset recovers).
+  // NVIC_SystemReset is a bare peripheral reset — the UF2 bootloader
+  // re-applies our image and tetherd resumes on the fresh enumeration.
+  g_system_reset_fn = []() { NVIC_SystemReset(); };
+
   // Construct the serial link: ArduinoHardwareSerial + LoRaRadio.
   auto serial_port = std::make_shared<ArduinoHardwareSerial>(Serial);
   g_link = std::make_shared<tether::bridge::SerialLink>(serial_port, radio);
@@ -261,7 +269,7 @@ void loop() {
   extern int16_t g_begin_st; extern int16_t g_tcxo_st;
   static bool boot_printed = false;
   if (!boot_printed) { boot_printed = true;
-    Serial.println("[BR] BOOTv9 " __DATE__ " " __TIME__);
+    Serial.println("[BR] BOOTv10 " __DATE__ " " __TIME__);
     Serial.flush();
   }
   // Post-DFU bounce: nrfutil's "Activate" reset does NOT always let
@@ -289,11 +297,12 @@ void loop() {
   static uint32_t hb=0; if(millis()-hb>3000){hb=millis();
     // Probe calls disabled: raw SPI pokes between real traffic can
     // perturb chip state. begin=0 in the line is the health signal.
-    extern int16_t g_rx_last_st; extern uint32_t g_rx_calls, g_rx_hits;
+    extern int16_t g_rx_last_st; extern uint32_t g_rx_calls, g_rx_hits; extern uint32_t g_tx_phantom;
     const int busy_lv = digitalRead(46), dio1_lv = digitalRead(47);
     extern uint32_t g_spi_reinit, g_spi_ok, g_rst_pulses; extern int16_t g_spi_post_st; extern uint8_t g_spi_post_v0;
     extern float g_noise_rssi, g_last_rssi;
-    Serial.printf("[BR] alive " __TIME__ " begin=%d calls=%u hits=%u st=%d busy=%d dio1=%d spiR=%u ok=%u rst=%u pst=%d pv=%c nrssi=%.1f hrssi=%.1f\n",(int)g_begin_st,g_rx_calls,g_rx_hits,(int)g_rx_last_st,busy_lv,dio1_lv,g_spi_reinit,g_spi_ok,g_rst_pulses,(int)g_spi_post_st,(char)g_spi_post_v0,g_noise_rssi,g_last_rssi); Serial.flush();}
+    if (g_verbose) {
+      Serial.printf("[BR] alive " __TIME__ " begin=%d calls=%u hits=%u st=%d busy=%d dio1=%d spiR=%u ok=%u rst=%u ph=%u pst=%d pv=%c nrssi=%.1f hrssi=%.1f\n",(int)g_begin_st,g_rx_calls,g_rx_hits,(int)g_rx_last_st,busy_lv,dio1_lv,g_spi_reinit,g_spi_ok,g_rst_pulses,g_tx_phantom,(int)g_spi_post_st,(char)g_spi_post_v0,g_noise_rssi,g_last_rssi); Serial.flush(); } }
   static uint32_t last_feed_ms = 0;
 
   // Drive the serial link: drain serial → configure/TX, attempt

@@ -17,7 +17,7 @@
 #include <cstddef>
 
 #if defined(__has_include)
-#if __has_include(<span>) && defined(__cpp_lib_span)
+#if __has_include(<span>) && (__cplusplus >= 202002L)
 #define TETHER_HAVE_STD_SPAN 1
 #else
 #define TETHER_HAVE_STD_SPAN 0

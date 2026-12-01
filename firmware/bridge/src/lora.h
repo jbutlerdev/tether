@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <span>
+#include "tspan.h"
 #include <string>
 #include <vector>
 
@@ -98,7 +98,7 @@ public:
   virtual void WaitWhileBusy() = 0;
 
   // Transmit a packet (blocking until the radio accepts it).
-  virtual void Send(std::span<const uint8_t> packet) = 0;
+  virtual void Send(tether::span<const uint8_t> packet) = 0;
 
   // Block until a packet arrives or timeout_ms elapses. Returns
   // nullopt on timeout.
@@ -152,7 +152,7 @@ public:
     call_log.push_back("set_frequency");
   }
   void WaitWhileBusy() override { call_log.push_back("busy_wait"); }
-  void Send(std::span<const uint8_t> /*packet*/) override {
+  void Send(tether::span<const uint8_t> /*packet*/) override {
     call_log.push_back("busy_wait");
     call_log.push_back("spi_transfer");
   }
@@ -210,6 +210,13 @@ public:
   }
 
   // Returns true on success, false on out-of-range channel.
+  // Direct frequency pin (Hz) — bypasses the bw-dependent channel
+  // table, which cannot express every (bw, freq) pair (e.g. BW250 at
+  // 902.125 to shadow a Meshtastic LONG_FAST node).
+  void SetFrequencyHz(uint64_t frequency_hz) {
+    backend_->SetFrequency(frequency_hz);
+  }
+
   bool SetChannel(uint8_t ch) {
     auto channel = Channel::FromIndex(ch);
     if (!channel.has_value()) {
@@ -232,7 +239,7 @@ public:
     return backend_->StartCAD();
   }
 
-  void Transmit(std::span<const uint8_t> packet) {
+  void Transmit(tether::span<const uint8_t> packet) {
     backend_->WaitWhileBusy();
     backend_->Send(packet);
   }

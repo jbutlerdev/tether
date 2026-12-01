@@ -36,10 +36,17 @@ static tether::bridge::RadioLibBackend* g_self = nullptr;
 static uint8_t probe_status_impl();  // defined after the class
 // RX diagnostics (global scope; read by the alive line in main.cpp)
 int16_t g_rx_last_st = 999;
+uint32_t g_unarm_watchdog = 0;
+uint32_t g_tx_phantom = 0;
+extern "C" volatile bool g_verbose;
 uint32_t g_rx_calls = 0, g_rx_hits = 0;
+extern "C" uint32_t g_rx_hits_pub(void) { return g_rx_hits; }
+extern "C" uint32_t g_rx_calls_pub(void) { return g_rx_calls; }
+
 uint32_t g_spi_reinit = 0, g_spi_ok = 0;
 int16_t g_spi_post_st = 999; uint8_t g_spi_post_v0 = 0;
 uint32_t g_rst_pulses = 0;
+extern "C" uint32_t g_rst_pulses_pub(void) { return g_rst_pulses; }
 float g_last_rssi = 0;
 float g_noise_rssi = 0;
 extern volatile bool g_radio_ready;  // defined in serial_link.cpp
@@ -298,6 +305,7 @@ public:
   }
 
   void Send(tether::span<const uint8_t> packet) override {
+    const uint32_t t0 = millis();
     // RadioLib's transmit takes (data, len, addr=0). Copy the span
     // into a contiguous buffer because the API takes uint8_t* (non-
     // const) and span<const uint8_t> is read-only.
@@ -308,9 +316,29 @@ public:
       Serial.printf("[BR] TX pre-clear dio1\\n");
     }
     int16_t st = radio_.transmit(buf.data(), buf.size());
-    Serial.printf("[BR] TX st=%d len=%u sf=%d bw=%d freq=%.1f\n", (int)st,
+    const uint32_t el = (uint32_t)(millis() - t0);
+    Serial.printf("[BR] TX st=%d len=%u sf=%d bw=%d freq=%.1f el=%u\n", (int)st,
                   (unsigned)buf.size(), (int)preset_.spread_factor,
-                  (int)preset_.bandwidth_hz, freq_mhz_);
+                  (int)preset_.bandwidth_hz, freq_mhz_, (unsigned)el);
+    // PHANTOM-TX SENTINEL: a real SF11 frame is ≥ 1 s of airtime and
+    // RadioLib's transmit() only returns ERR_NONE after the DIO1
+    // TxDone interrupt. st==0 in <500 ms means the IRQ was faked
+    // (latched or ignored) and NOTHING keyed the PA — the exact
+    // signature of the ~5-min SX1261 RF-state-machine freeze that
+    // also deafens RX while SPI stays alive. Recover like a busy-
+    // stuck chip: RST (POR) + full bring-up replay. The radio task
+    // re-sends the chunk on its own ACK timeout.
+    if (st == RADIOLIB_ERR_NONE && el < 500) {
+      Serial.println("[BR] PHANTOM TX: rst+full reinit");
+      g_tx_phantom++;
+      pinMode(38, OUTPUT);
+      digitalWrite(38, LOW); delayMicroseconds(300);
+      digitalWrite(38, HIGH); delay(10);
+      begun_ = false;
+      rx_armed_ = false;
+      Configure(preset_);
+      g_rst_pulses++;
+    }
   }
 
   // Diagnostics for the alive line: last raw receive() status.
@@ -335,6 +363,38 @@ public:
     // pending), readData at the packet boundary, re-arm there only.
     (void)timeout_ms;
     g_rx_calls++;
+    // SCHEDULED SELF-HEAL: the SX1261 on this board deterministically
+    // enters an RF-frozen state 2-6 min after every bring-up (no
+    // preamble lock, RSSI pinned at -124 floor, stale FIFO re-reads,
+    // phantom TxDone) while SPI register reads stay healthy — so no
+    // SPI-level probe can detect it and Meshtastic's own driver never
+    // hits it (its poll structure differs). We simply outrun it: a
+    // periodic POR + full bring-up replay every 2 minutes. Cost: one
+    // ~50 ms blind window per 120 s, far cheaper than 100 % deafness.
+    {
+      static uint32_t s_heal = millis();
+      if ((uint32_t)(millis() - s_heal) > 120000) {
+        s_heal = millis();
+        Serial.println("[BR] SELFHEAL: periodic rst+reinit");
+        pinMode(38, OUTPUT);
+        digitalWrite(38, LOW); delayMicroseconds(300);
+        digitalWrite(38, HIGH); delay(10);
+        begun_ = false;
+        rx_armed_ = false;
+        Configure(preset_);
+        g_rst_pulses++;
+        return std::nullopt;
+      }
+    }
+    if (g_verbose && g_rx_calls % 5000 == 7) {
+      Serial.printf("[BR] RXC calls=%u armed=%d arm_ms=%u now=%u dio1=%d wd=%u\n",
+                    g_rx_calls, (int)rx_armed_, (unsigned)arm_ms_, (unsigned)millis(),
+                    (int)digitalRead(pin_dio1_), g_unarm_watchdog);
+    }
+    if (g_verbose && !rx_armed_ && (g_rx_calls % 2000 == 3)) {
+      Serial.printf("[BR] RXUNARMED calls=%u unarm_wd=%u post=%d v=%02x\n",
+                    g_rx_calls, g_unarm_watchdog, (int)g_spi_post_st, (unsigned)g_spi_post_v0);
+    }
     if (!rx_armed_) {
       // Self-healing SPI probe — runs ONLY between RX windows (never
       // mid-preamble: raw register reads while the correlator is live
@@ -355,12 +415,51 @@ public:
             digitalWrite(38, HIGH); delay(10);
             post = radio_.ReadRegPub(0x0320, v4, 4);
             g_rst_pulses++;
+            // The RST pulse is a POR: the chip lost ALL configuration
+            // (packet params, syncword, PA setup, DIO map, TCXO). The
+            // old code re-armed startReceive() on the unconfigured
+            // chip — RX could then never fire again (observed: chip
+            // died ~6 min into a session, pv=0x00 pst=999, TX st=0
+            // went fake, hits frozen). Replay the FULL bring-up.
+            // TRAP #6 (begin kills a LIVE chip) does not apply: we
+            // only land here after having just reset the chip.
+            begun_ = false;
+            Configure(preset_);
+            Serial.printf("[BR] chip-dead recovery: rst+full reinit post=%d v=%02x\n",
+                          (int)post, (unsigned)v4[0]);
           }
           g_spi_reinit++;
           g_spi_post_st = (int16_t)post;
           g_spi_post_v0 = v4[0];
         } else {
           g_spi_ok++;
+        }
+      }
+      // BUSY GATE (root cause of the recurring chip-death): issuing
+      // SetRx/startReceive while the SX1261 asserts BUSY overwrites
+      // an in-flight internal operation and hard-locks the chip —
+      // observed as hits=0 + nrssi pinned at the floor + RLB_DBG
+      // "Timeout in 6415 ms" within 2-6 min of every fresh boot, on
+      // BOTH boards, while raw register reads still return "SX".
+      // Wait for BUSY to clear (1 s), and treat a stuck-BUSY chip as
+      // dead: reset pulse + full re-init, even if the version probe
+      // reads healthy.
+      {
+        uint32_t t0 = millis();
+        while (digitalRead(pin_busy_) == HIGH) {
+          if ((uint32_t)(millis() - t0) > 1000) break;
+          delay(1);
+        }
+        if (digitalRead(pin_busy_) == HIGH) {
+          Serial.println("[BR] busy-stuck: reset+reinit");
+          pinMode(38, OUTPUT);
+          digitalWrite(38, LOW); delayMicroseconds(300);
+          digitalWrite(38, HIGH); delay(10);
+          begun_ = false;
+          Configure(preset_);
+          g_rst_pulses++;
+          delay(5);
+          return std::nullopt;
         }
       }
       int16_t s = radio_.startReceive(); // RX_TIMEOUT_INF, DIO1 on complete
@@ -376,6 +475,7 @@ public:
     if (digitalRead(pin_dio1_) == LOW) {
       if ((uint32_t)(millis() - arm_ms_) > 30000) {
         rx_armed_ = false; // watchdog: DIO1 never fired
+        g_unarm_watchdog++;
       }
       if (g_rx_calls % 200 == 7) { g_noise_rssi = radio_.getRSSI(); }
       return std::nullopt;

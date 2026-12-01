@@ -24,6 +24,7 @@ type Config struct {
 	Audio         AudioConfig         `toml:"audio"`
 	Conversations ConversationsConfig `toml:"conversations"`
 	Web           WebConfig           `toml:"web"`
+	Radio         RadioConfig         `toml:"radio"`
 }
 
 // WebConfig is the operator web console (link state of both radios,
@@ -58,6 +59,28 @@ type MapNode struct {
 type SerialConfig struct {
 	Port string `toml:"port"`
 	Baud int    `toml:"baud"`
+	// Verbose turns on the bridge's diagnostic printf firehose via
+	// kVerbose at init. Leave false in production: the printf storm
+	// starves TinyUSB CDC-OUT servicing on the nRF52840 cooperative
+	// loop and is the suspected console-wedge trigger.
+	Verbose bool `toml:"verbose"`
+}
+
+// RadioConfig overrides the LoRa air parameters pushed to the bridge
+// via kSetConfig at Init. Zero fields keep the research.md §6.1
+// defaults (SF11/BW125/CR4:8/sync 0xF3). The handheld matches these
+// over the air via CMD:MESH / CMD:TETHER, whose profiles are
+// SF11/BW250/CR4:5/sync 0x2B — set these to the same values to run
+// the LONG_FAST-class link (2x throughput; SF11/BW125 takes ~1 min
+// per 62 B chunk with ACK round-trips).
+type RadioConfig struct {
+	SF      int `toml:"sf"`
+	Bandwidth int `toml:"bandwidth_hz"`
+	CR      int `toml:"coding_rate"`
+	Sync    int `toml:"sync_word"`
+	// FrequencyHz overrides the derived channel frequency when non-zero
+	// (bridge kSetConfig payload[5..8]).
+	FrequencyHz int `toml:"frequency_hz"`
 }
 
 // ForgeConfig is the forge HTTP + SSE client.

@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
+#include "tspan.h"
 #include <vector>
 
 namespace tether::bridge {
@@ -34,6 +34,18 @@ enum class FrameType : uint8_t {
   // (US915 channel index 0..63). The bridge resolves index → frequency
   // via LoRaRadio::SetChannel.
   kSetChannel = 0x11,
+  // kPing: Go→bridge, console liveness probe (host heartbeat).
+  // Payload may carry an arbitrary opaque echo (we use 4 bytes).
+  kPing = 0x20,
+  // kPong: bridge→Go, reply to kPing. Payload = 16 bytes:
+  // uptime_ms u32 LE | ready u8 | rx_calls u32 LE | hits u32 LE |
+  // rst_pulses u32 LE | reserved u8.
+  kPong = 0x21,
+  // kVerbose: Go→bridge, toggle diagnostic printf firehose (1 byte,
+  // non-zero = on). Off by default: the printf storm starves the
+  // TinyUSB OUT servicing on the nRF52840 cooperative main loop and
+  // is the leading suspect for the console-wedge class of failures.
+  kVerbose = 0x22,
   kLog = 0x80,
   kError = 0xFF,
 };
@@ -58,12 +70,12 @@ std::vector<uint8_t> EncodeFrame(const Frame &f);
 
 // Decode bytes from Serial into a Frame. Returns nullopt on bad magic,
 // bad length, bad CRC, or truncated.
-std::optional<Frame> DecodeFrame(std::span<const uint8_t> bytes);
+std::optional<Frame> DecodeFrame(tether::span<const uint8_t> bytes);
 
 // Streaming decoder: accumulates bytes, emits complete frames.
 class FrameDecoder {
 public:
-  void Feed(std::span<const uint8_t> bytes);
+  void Feed(tether::span<const uint8_t> bytes);
   std::optional<Frame> Next();
 
 private:

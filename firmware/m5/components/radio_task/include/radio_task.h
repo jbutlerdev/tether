@@ -214,6 +214,9 @@ private:
   RadioMessage current_msg_;
   uint32_t current_chunks_total_ = 0;
   uint32_t current_chunks_acked_ = 0;
+  // Which chunk the current retransmits_left_ budget belongs to
+  // (per-chunk retry accounting; -1 = none in flight).
+  int32_t retr_chunk_ = -1;
   // TX-side cumulative ACK window (research.md §8.6): every seq <
   // next_expected_ is acked by implication; acked_bitmap_ bit i covers
   // seq (next_expected_ + i).

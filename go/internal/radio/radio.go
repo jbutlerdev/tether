@@ -45,6 +45,11 @@ type Preset struct {
 	CodingRate      uint8  // 5..8 (meaning 4/5 .. 4/8)
 	TxPowerDbm      int8   // -9..+22
 	SyncWord        uint8  // 0xF3 for private
+	// FrequencyHz optionally overrides the US915 channel-table derived
+	// centre frequency (bridge kSetConfig payload[5..8], LE). 0 = use
+	// the channel table. Lets a config express e.g. Meshtastic ch1
+	// 902.125 MHz at BW250 exactly.
+	FrequencyHz uint32
 }
 
 // Channel identifies a US915 sub-band. Index 0..63; Hz is the computed

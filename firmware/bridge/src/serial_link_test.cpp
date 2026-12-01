@@ -52,7 +52,7 @@ void test_serial_link_rx_packet_to_serial() {
   link.Step(); // drains serial, then attempts RX
 
   // The serial port's write buffer should hold one frame.
-  TEST_ASSERT_EQUAL_size_t(1, serial->writes.size());
+  TEST_ASSERT_EQUAL_UINT(1, serial->writes.size());
   const auto &bytes = serial->writes.front();
 
   // Decode the frame and check type + payload.
@@ -61,7 +61,7 @@ void test_serial_link_rx_packet_to_serial() {
   TEST_ASSERT_TRUE(decoded.has_value());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(FrameType::kRxPacket),
                           static_cast<uint8_t>(decoded->type));
-  TEST_ASSERT_EQUAL_size_t(4, decoded->payload.size());
+  TEST_ASSERT_EQUAL_UINT(4, decoded->payload.size());
   TEST_ASSERT_EQUAL_UINT8(0xDE, decoded->payload[0]);
   TEST_ASSERT_EQUAL_UINT8(0xEF, decoded->payload[3]);
 }
@@ -114,18 +114,103 @@ void test_serial_link_cad_result_to_serial() {
   link.QueueCadResult(/*channel_busy=*/false);
   link.Step();
 
-  TEST_ASSERT_EQUAL_size_t(1, serial->writes.size());
+  TEST_ASSERT_EQUAL_UINT(1, serial->writes.size());
   auto decoded = DecodeFrame(std::span<const uint8_t>(
       serial->writes.front().data(), serial->writes.front().size()));
   TEST_ASSERT_TRUE(decoded.has_value());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(FrameType::kCadResult),
                           static_cast<uint8_t>(decoded->type));
-  TEST_ASSERT_EQUAL_size_t(1, decoded->payload.size());
+  TEST_ASSERT_EQUAL_UINT(1, decoded->payload.size());
   TEST_ASSERT_EQUAL_UINT8(0x00, decoded->payload[0]); // channel free
 }
 
 // Test 4: kSetConfig applies the new config to the radio. The frame
 // payload encodes SF / BW / CR / sync / power as a small binary blob.
+// ── console liveness heartbeat + wedge watchdog (2026-11-30) ─────────────
+
+extern "C" volatile bool g_verbose;
+extern "C" void (*g_system_reset_fn)(void);
+extern "C" volatile bool g_wedge_rebooted;
+
+namespace {
+int g_reset_calls = 0;
+void ResetStub() { g_reset_calls++; }
+} // namespace
+
+void test_serial_link_ping_replies_pong() {
+  auto serial = std::make_shared<MockSerialPort>();
+  auto radio_backend = std::make_shared<MockRadioBackend>();
+  auto radio = std::make_shared<LoRaRadio>(radio_backend);
+  SerialLink link(serial, radio);
+
+  Frame ping{};
+  ping.type = FrameType::kPing;
+  ping.payload = std::vector<uint8_t>{9, 0, 0, 0};
+  auto bytes = EncodeFrame(ping);
+  serial->Feed(std::span<const uint8_t>(bytes.data(), bytes.size()));
+
+  link.Step();
+
+  TEST_ASSERT_EQUAL_UINT(1, serial->writes.size());
+  auto decoded = DecodeFrame(std::span<const uint8_t>(
+      serial->writes.front().data(), serial->writes.front().size()));
+  TEST_ASSERT_TRUE(decoded.has_value());
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(FrameType::kPong),
+                          static_cast<uint8_t>(decoded->type));
+  TEST_ASSERT_EQUAL_UINT(16, decoded->payload.size());
+  TEST_ASSERT_EQUAL_UINT8(1, decoded->payload[4]);  // ready (host stub)
+}
+
+void test_serial_link_verbose_toggles_flag() {
+  extern volatile bool g_verbose;
+  auto serial = std::make_shared<MockSerialPort>();
+  auto radio_backend = std::make_shared<MockRadioBackend>();
+  auto radio = std::make_shared<LoRaRadio>(radio_backend);
+  SerialLink link(serial, radio);
+
+  Frame v{};
+  v.type = FrameType::kVerbose;
+  v.payload = std::vector<uint8_t>{1};
+  auto on = EncodeFrame(v);
+  serial->Feed(std::span<const uint8_t>(on.data(), on.size()));
+  link.Step();
+  TEST_ASSERT_TRUE(g_verbose);
+
+  v.payload = std::vector<uint8_t>{0};
+  auto off = EncodeFrame(v);
+  serial->Feed(std::span<const uint8_t>(off.data(), off.size()));
+  link.Step();
+  TEST_ASSERT_FALSE(g_verbose);
+}
+
+void test_serial_link_wedge_watchdog_reboots() {
+  auto serial = std::make_shared<MockSerialPort>();
+  auto radio_backend = std::make_shared<MockRadioBackend>();
+  auto radio = std::make_shared<LoRaRadio>(radio_backend);
+  SerialLink link(serial, radio);
+
+  g_system_reset_fn = ResetStub;
+  g_reset_calls = 0;
+  g_wedge_rebooted = false;
+
+  // Host was heard at t=1000; host-build millis() returns 0, so the
+  // computed silence underflows past the 30 s threshold — i.e. a dead
+  // heartbeat must trigger exactly one reboot request.
+  link.NoteHostActivityForTest(1000);
+  link.CheckHostWatchdog();
+  TEST_ASSERT_TRUE(g_wedge_rebooted);
+  TEST_ASSERT_EQUAL_INT(1, g_reset_calls);
+
+  // Fresh heartbeat → silence 0 → no further reboot.
+  g_wedge_rebooted = false;
+  link.NoteHostActivityForTest(0);
+  link.CheckHostWatchdog();
+  TEST_ASSERT_FALSE(g_wedge_rebooted);
+  TEST_ASSERT_EQUAL_INT(1, g_reset_calls);
+
+  g_system_reset_fn = nullptr;
+}
+
 void test_serial_link_set_config_applies_preset() {
   auto serial = std::make_shared<MockSerialPort>();
   auto radio_backend = std::make_shared<MockRadioBackend>();
@@ -181,7 +266,7 @@ void test_serial_link_drops_bad_crc_then_processes_next() {
   const size_t tx_count =
       std::count(radio_backend->call_log.begin(), radio_backend->call_log.end(),
                  std::string("spi_transfer"));
-  TEST_ASSERT_EQUAL_size_t(1, tx_count);
+  TEST_ASSERT_EQUAL_UINT(1, tx_count);
 }
 
 // Test 6: a frame that arrives on the serial port with an unknown type
@@ -207,7 +292,7 @@ void test_serial_link_drops_unknown_type() {
   const size_t calls_before = radio_backend->call_log.size();
   link.Step();
   const size_t calls_after = radio_backend->call_log.size();
-  TEST_ASSERT_EQUAL_size_t(2, calls_after - calls_before);
+  TEST_ASSERT_EQUAL_UINT(2, calls_after - calls_before);
   // And the two calls should be busy_wait + receive (no spi_transfer).
   bool saw_tx = false;
   for (size_t i = calls_before; i < calls_after; ++i) {
@@ -228,7 +313,7 @@ void test_serial_link_idle_step_does_nothing() {
   SerialLink link(serial, radio);
 
   link.Step();
-  TEST_ASSERT_EQUAL_size_t(0, serial->writes.size());
+  TEST_ASSERT_EQUAL_UINT(0, serial->writes.size());
 }
 
 // Test 8: queued kTxDone completion (from a previous LoRa TX) is
@@ -242,7 +327,7 @@ void test_serial_link_tx_done_emitted_to_serial() {
   link.QueueTxDone();
   link.Step();
 
-  TEST_ASSERT_EQUAL_size_t(1, serial->writes.size());
+  TEST_ASSERT_EQUAL_UINT(1, serial->writes.size());
   auto decoded = DecodeFrame(std::span<const uint8_t>(
       serial->writes.front().data(), serial->writes.front().size()));
   TEST_ASSERT_TRUE(decoded.has_value());
@@ -357,11 +442,11 @@ void test_serial_link_cad_result_busy_emits_one() {
   link.QueueCadResult(true);
   link.Step();
 
-  TEST_ASSERT_EQUAL_size_t(1, serial->writes.size());
+  TEST_ASSERT_EQUAL_UINT(1, serial->writes.size());
   auto decoded = DecodeFrame(std::span<const uint8_t>(
       serial->writes.front().data(), serial->writes.front().size()));
   TEST_ASSERT_TRUE(decoded.has_value());
-  TEST_ASSERT_EQUAL_size_t(1, decoded->payload.size());
+  TEST_ASSERT_EQUAL_UINT(1, decoded->payload.size());
   TEST_ASSERT_EQUAL_UINT8(0x01, decoded->payload[0]);
 }
 
@@ -377,7 +462,7 @@ void test_serial_link_drains_cad_then_txdone_in_order() {
   link.QueueTxDone();
   link.Step();
 
-  TEST_ASSERT_EQUAL_size_t(2, serial->writes.size());
+  TEST_ASSERT_EQUAL_UINT(2, serial->writes.size());
   auto f0 = DecodeFrame(std::span<const uint8_t>(serial->writes[0].data(),
                                                  serial->writes[0].size()));
   auto f1 = DecodeFrame(std::span<const uint8_t>(serial->writes[1].data(),
@@ -496,6 +581,9 @@ int main(int /*argc*/, char ** /*argv*/) {
   RUN_TEST(test_serial_link_rx_packet_to_serial);
   RUN_TEST(test_serial_link_serial_to_tx);
   RUN_TEST(test_serial_link_cad_result_to_serial);
+  RUN_TEST(test_serial_link_ping_replies_pong);
+  RUN_TEST(test_serial_link_verbose_toggles_flag);
+  RUN_TEST(test_serial_link_wedge_watchdog_reboots);
   RUN_TEST(test_serial_link_set_config_applies_preset);
   RUN_TEST(test_serial_link_drops_bad_crc_then_processes_next);
   RUN_TEST(test_serial_link_drops_unknown_type);

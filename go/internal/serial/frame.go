@@ -68,6 +68,19 @@ const (
 	// channel. Payload = 1 byte (US915 channel index 0..63); the
 	// bridge resolves index → frequency.
 	FrameSetChannel FrameType = 0x11
+	// FramePing is the console-liveness heartbeat (Go→bridge). The
+	// bridge answers with FramePong. Pong silence while DTR is
+	// asserted means the bridge's USB CDC OUT path has wedged (its
+	// console watchdog self-reboots on the same condition; the host
+	// observes and reports it).
+	FramePing FrameType = 0x20
+	// FramePong is the heartbeat reply (bridge→Go). Payload = 16
+	// bytes: uptime u32 | ready u8 | rx_calls u32 | hits u32 |
+	// rst_pulses u24.
+	FramePong FrameType = 0x21
+	// FrameVerbose toggles the bridge's diagnostic printf firehose
+	// (1 byte, non-zero = on). Off by default — see frame.go header.
+	FrameVerbose FrameType = 0x22
 	// FrameLog is a log line from the bridge.
 	FrameLog FrameType = 0x80
 	// FrameError is an error message from the bridge.
