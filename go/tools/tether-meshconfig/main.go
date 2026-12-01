@@ -27,6 +27,7 @@ import (
 
 func main() {
 	port := flag.String("port", "/dev/ttyACM0", "serial console port")
+	ping := flag.Bool("ping", false, "request an immediate nodeinfo rebroadcast (public-key refresh)")
 	name := flag.String("name", "", "set node long name")
 	region := flag.String("region", "", "LoRa region (US)")
 	preset := flag.String("preset", "", "modem preset: long_fast | custom")
@@ -135,8 +136,17 @@ func main() {
 		sent++
 	}
 
+	if *ping {
+		if err := b.Client().SendNodeinfoPing(); err != nil {
+			fmt.Fprintln(os.Stderr, "nodeinfo ping:", err)
+			os.Exit(1)
+		}
+		fmt.Println("nodeinfo rebroadcast requested")
+		sent++
+	}
+
 	if sent == 0 {
-		fmt.Fprintln(os.Stderr, "nothing to do (pass -name/-region/-preset)")
+		fmt.Fprintln(os.Stderr, "nothing to do (pass -name/-region/-preset/-ping)")
 		os.Exit(2)
 	}
 	// Admin config changes persist then reboot the node; give the

@@ -36,6 +36,8 @@ func TestBridgeInitSendReceive(t *testing.T) {
 	}
 
 	// Send an envelope -> frame on the wire with portnum 260.
+	// (Regression: packet id must be randomized; id=0 gets eaten by
+	// the receiver's duplicate cache after the first packet.)
 	go func() {
 		env := &protocolpb.Envelope{
 			SenderId: &protocolpb.NodeId{Value: 2},
@@ -232,5 +234,51 @@ func TestBridgeLivenessHeartbeats(t *testing.T) {
 	bridge, ok := nodes[0xAA]
 	if !ok || !bridge.Alive {
 		t.Fatalf("attached node not alive while session connected: %+v", nodes[0xAA])
+	}
+}
+
+func TestSendPacketIDsAreRandomized(t *testing.T) {
+	fn := handshakedFake()
+	b := &Bridge{
+		cfg:    BridgeCfg{Port: "x", Now: func() time.Time { return time.Unix(6000, 0) }},
+		pkts:   make(chan Packet, 8),
+		client: New(Config{OpenPort: func() (Port, error) { return fn, nil }}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := b.Init(ctx, mtradio.Preset{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.client.SendText(0x99, "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.client.SendText(0x99, "two"); err != nil {
+		t.Fatal(err)
+	}
+	var ids []uint32
+	for deadline := time.Now().Add(2 * time.Second); len(ids) < 2 && time.Now().Before(deadline); {
+		wire := <-fn.w
+		f, err := DecodeOne(bytes.NewReader(wire))
+		if err != nil {
+			continue
+		}
+		var tr mtproto.ToRadio
+		if err := proto.Unmarshal(f, &tr); err != nil {
+			continue
+		}
+		if p := tr.GetPacket(); p != nil && p.GetDecoded() != nil {
+			ids = append(ids, p.GetId())
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatalf("saw %d wire packets", len(ids))
+	}
+	for _, id := range ids {
+		if id == 0 {
+			t.Fatal("packet id 0 — duplicate-cache food")
+		}
+	}
+	if ids[0] == ids[1] {
+		t.Fatalf("packet ids repeat: %x", ids[0])
 	}
 }

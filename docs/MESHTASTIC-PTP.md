@@ -144,3 +144,39 @@ LilyGo T3-S3 MVS          RAK4631 (stock Meshtastic)        this machine
 - `num_packets_rx_bad` climbing on the node is the *expected* sign
   the old tether-firmware handheld is still shouting at it (frames
   decode at PHY, fail Meshtastic framing).
+
+## TRAP #42 — PKC-locked DMs on fresh nodes (the "silently deaf DM" bug)
+
+Symptom: a freshly (re)provisioned node accepts `ToRadio.packet` DMs from
+its API ("sent") and the peer's journal says:
+
+    [ServerAPI] Unknown public key for destination node 0x… (portnum 1),
+                refusing to send legacy DM
+    ERROR Error=39, return NAK and drop packet
+
+Cause: since 2.6 DM payloads are encrypted with the **destination's
+public key**, which lives in *your* nodedb copy of the *peer's* nodeinfo.
+A fresh nodedb has none; idle nodes (no originator) also never
+rebroadcast their own nodeinfo, so the pair can stay mutually deaf
+indefinitely.
+
+Cure (both sides): `ToRadio.heartbeat{nonce:1}` — an upstream firmware
+affordance that makes the node immediately broadcast its own nodeinfo
+(public key included). `tether-meshconfig -ping` wraps it; provisioning
+now fires it automatically. Verify with a DM: it must land in the
+console transcript and flip the node's pill to alive.
+
+Companion fixes this came in with (all live-tested against
+!62d92240 / !39a17f37 / !af90d420):
+
+* **Packet ids must be randomized.** `MeshPacket.id` left at 0 passes the
+  receiver's duplicate cache exactly once; every later id-0 packet is
+  silently dropped as an echo. `nextPacketID()` mirrors the firmware's
+  partially-randomized ids.
+* **Liveness comes from overheard packets, not the nodedb.** Firmware
+  does not persist `last_heard` in nodeinfo dumps; the client's
+  per-node `lastSeen` (updated from every `FromRadio.packet`, encrypted
+  included) is what makes the console pills honest.
+* **TCP transport** (`tcp://host:4403`) for networked nodes
+  (meshzerod Pi). Identical framing; keepalive = empty `ToRadio{}`
+  every 60 s (firmware `SERIAL_CONNECTION_TIMEOUT` is 15 min).

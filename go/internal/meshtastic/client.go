@@ -17,6 +17,8 @@ package meshtastic
 
 import (
 	"context"
+	crand "crypto/rand"
+	binary "encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +28,15 @@ import (
 	mtproto "github.com/jbutlerdev/tether/go/internal/meshtastic/mtproto" // pkg name is `generated`
 	"google.golang.org/protobuf/proto"
 )
+
+// KeepaliveInterval: the firmware considers a serial/TCP client
+// "connected" only while it has heard bytes from us within ~2 min
+// (SERIAL_CONNECTION_TIMEOUT), and only pushes received packets to
+// *connected* clients. An empty ToRadio{} frame (just the 4-byte
+// 0x94C3 header) counts as contact without triggering a config
+// re-dump, so received traffic keeps flowing between the full
+// want_config refreshes.
+const KeepaliveInterval = 60 * time.Second
 
 // ConfigRequestInterval matches the official clients: re-request
 // config periodically so a node that rebooted re-populates our DB.
@@ -160,8 +171,9 @@ func (c *Client) session(ctx context.Context) error {
 		}
 	}()
 
-	ticker := time.NewTicker(ConfigRequestInterval)
+	ticker := time.NewTicker(KeepaliveInterval)
 	defer ticker.Stop()
+	sinceDump := time.Duration(0)
 	for {
 		select {
 		case <-ctx.Done():
@@ -176,8 +188,17 @@ func (c *Client) session(ctx context.Context) error {
 			}
 			c.handle(&fr)
 		case <-ticker.C:
-			if err := c.requestConfig(p); err != nil {
+			// Empty ToRadio: keeps the firmware's client-connection
+			// timer fresh so it keeps pushing our way.
+			if err := c.send(p, &mtproto.ToRadio{}); err != nil {
 				return err
+			}
+			sinceDump += KeepaliveInterval
+			if sinceDump >= ConfigRequestInterval {
+				sinceDump = 0
+				if err := c.requestConfig(p); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -258,6 +279,42 @@ func (c *Client) upsertNodeInfo(ni *mtproto.NodeInfo) {
 	}
 }
 
+// nextPacketID mirrors the firmware's "partially randomized packet
+// id". Never originate id=0: receivers keep a recent-id duplicate
+// cache, so the first id-0 packet passes and every later one is
+// silently dropped as an echo.
+func (c *Client) nextPacketID() uint32 {
+	for attempt := 0; attempt < 8; attempt++ {
+		var b [4]byte
+		if _, err := crand.Read(b[:]); err != nil {
+			break
+		}
+		if id := binary.BigEndian.Uint32(b[:]); id != 0 {
+			return id
+		}
+	}
+	return uint32(c.cfg.Now().UnixNano())
+}
+
+// SendNodeinfoPing asks the attached node to immediately rebroadcast
+// its own nodeinfo (ToRadio.heartbeat nonce=1 — an upstream firmware
+// affordance). Freshly (re)provisioned nodes hold stale identities in
+// everyone else's nodedb, and 2.6-style DMs are encrypted with the
+// destination's *public key*: until the updated nodeinfo — key
+// included — reaches the air, peers "refuse to send legacy DM" with
+// PKC_ERROR. Pair with a peer-side nodeinfo request to unblock.
+func (c *Client) SendNodeinfoPing() error {
+	c.mu.Lock()
+	p := c.port
+	c.mu.Unlock()
+	if p == nil {
+		return errors.New("meshtastic: not connected")
+	}
+	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Heartbeat{
+		Heartbeat: &mtproto.Heartbeat{Nonce: 1},
+	}})
+}
+
 // SendText sends a UTF-8 text message (TEXT_MESSAGE_APP) to node
 // (0 = broadcast). Returns after the frame is written; delivery ACKs
 // arrive as ROUTING_APP packets via onPacket.
@@ -269,6 +326,7 @@ func (c *Client) SendText(to uint32, text string) error {
 		return errors.New("meshtastic: not connected")
 	}
 	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
+		Id:       c.nextPacketID(),
 		To:       to,
 		WantAck:  to != 0,
 		Priority: mtproto.MeshPacket_RELIABLE,
@@ -289,6 +347,7 @@ func (c *Client) SendRaw(to uint32, portnum mtproto.PortNum, payload []byte) err
 		return errors.New("meshtastic: not connected")
 	}
 	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
+		Id:       c.nextPacketID(),
 		To:       to,
 		WantAck:  to != 0,
 		Priority: mtproto.MeshPacket_RELIABLE,
