@@ -1,0 +1,265 @@
+package meshtastic
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"testing"
+	"time"
+
+	mtproto "github.com/jbutlerdev/tether/go/internal/meshtastic/mtproto"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestCRC16(t *testing.T) {
+	// canonical CCITT-FALSE check value for "123456789"
+	if got := crc16CCITT([]byte("123456789")); got != 0x29B1 {
+		t.Fatalf("crc16CCITT = %04x, want 29B1", got)
+	}
+}
+
+func TestFrameRoundtrip(t *testing.T) {
+	payload := []byte{0x08, 0x01, 0x12, 0x03, 'a', 'b', 'c'}
+	f, err := EncodeOne(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f[0] != 0x94 || f[1] != 0xC3 {
+		t.Fatalf("missing magic: %x", f[:2])
+	}
+	got, err := DecodeOne(bytes.NewReader(f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("roundtrip: got %x want %x", got, payload)
+	}
+}
+
+func TestFrameResyncGarbage(t *testing.T) {
+	payload := []byte{0x01, 0x02}
+	f, _ := EncodeOne(payload)
+	// leading garbage + a false magic, then a real frame
+	stream := append([]byte("boot log noise \x94\xC3\xFF\xFF junk"), f...)
+	got, err := DecodeOne(bytes.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("resync failed: %x", got)
+	}
+}
+
+func TestFrameOversizeLenResync(t *testing.T) {
+	good, _ := EncodeOne([]byte{0xAA})
+	// a frame advertising an over-max length must be skipped, then the
+	// decoder must resynchronise onto the next real frame.
+	bad := []byte{0x94, 0xC3, 0xFF, 0xFF, 0xDE, 0xAD}
+	stream := append(append([]byte{}, bad...), good...)
+	got, err := DecodeOne(bytes.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != 0xAA {
+		t.Fatalf("oversize frame not skipped: %x", got)
+	}
+}
+
+func TestFrameTooLarge(t *testing.T) {
+	if _, err := EncodeOne(make([]byte, maxPayload+1)); err == nil {
+		t.Fatal("expected ErrFrameTooLarge")
+	}
+}
+
+// fakeNode answers want_config with my_info/node_info/config_complete
+// and can push arbitrary FromRadio frames, like a real bridge would.
+type fakeNode struct {
+	r   io.Reader
+	w   chan []byte
+	out chan []byte
+}
+
+func newFake() *fakeNode { return &fakeNode{w: make(chan []byte, 16), out: make(chan []byte, 16)} }
+
+func (f *fakeNode) Read(p []byte) (int, error) {
+	b, ok := <-f.out
+	if !ok {
+		return 0, io.EOF
+	}
+	return copy(p, b), nil
+}
+func (f *fakeNode) Write(p []byte) (int, error) {
+	cp := append([]byte{}, p...)
+	f.w <- cp
+	return len(p), nil
+}
+func (f *fakeNode) Close() error { return nil }
+
+func fromRadio(fr *mtproto.FromRadio) []byte {
+	b, err := proto.Marshal(fr)
+	if err != nil {
+		panic(err)
+	}
+	f, err := EncodeOne(b)
+	if err != nil {
+		panic(err)
+	}
+	return f
+}
+
+func TestClientHandshakeAndNodes(t *testing.T) {
+	fn := newFake()
+	c := New(Config{OpenPort: func() (Port, error) { return fn, nil }, Now: func() time.Time { return time.Unix(1000, 0) }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pkts := make(chan Packet, 4)
+	go c.Start(ctx, func(p Packet) { pkts <- p })
+
+	// client must send want_config
+	toFrame := <-fn.w
+	var tr mtproto.ToRadio
+	f, err := DecodeOne(bytes.NewReader(toFrame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Unmarshal(f, &tr); err != nil {
+		t.Fatal(err)
+	}
+	if tr.GetWantConfigId() == 0 {
+		t.Fatal("no want_config_id sent")
+	}
+
+	// node answers
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_MyInfo{MyInfo: &mtproto.MyNodeInfo{MyNodeNum: 0x11}}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_NodeInfo{NodeInfo: &mtproto.NodeInfo{
+		Num:      0x22,
+		User:     &mtproto.User{LongName: "LilyGo MVS", ShortName: "MVS"},
+		Position: &mtproto.Position{LatitudeI: proto.Int32(420546600), LongitudeI: proto.Int32(-711010200)},
+		Snr:      9.5,
+	}}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_ConfigCompleteId{ConfigCompleteId: 1000}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_Packet{Packet: &mtproto.MeshPacket{
+		From: 0x22, To: 0x11,
+		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+			Portnum: mtproto.PortNum_TEXT_MESSAGE_APP,
+			Payload: []byte("hello tether"),
+		}},
+	}}})
+
+	deadline := time.After(2 * time.Second)
+	for {
+		num, ok, _ := c.MyNode()
+		if num == 0x11 && ok {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("handshake not processed: num=%x ok=%v", num, ok)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	nodes := c.Nodes()
+	if len(nodes) != 1 {
+		t.Fatalf("nodes = %d, want 1", len(nodes))
+	}
+	n := nodes[0]
+	if n.LongName != "LilyGo MVS" || n.ShortName != "MVS" {
+		t.Fatalf("node identity: %+v", n)
+	}
+	if n.Lat < 42.05 || n.Lat > 42.06 || n.Lon > -71.10 || n.Lon < -71.11 {
+		t.Fatalf("position decode: %+v", n)
+	}
+	if n.SNR != 9.5 {
+		t.Fatalf("snr: %v", n.SNR)
+	}
+
+	select {
+	case p := <-pkts:
+		if p.Portnum != uint32(mtproto.PortNum_TEXT_MESSAGE_APP) || string(p.Payload) != "hello tether" {
+			t.Fatalf("packet: %+v", p)
+		}
+		if p.From != 0x22 {
+			t.Fatalf("from: %x", p.From)
+		}
+	case <-deadline:
+		t.Fatal("no packet delivered")
+	}
+}
+
+func TestClientReconnects(t *testing.T) {
+	var opens int
+
+	c := New(Config{
+		RetryInterval: 10 * time.Millisecond,
+		OpenPort: func() (Port, error) {
+			opens++
+			fn := newFake()
+			if opens == 1 {
+				// first session dies immediately after connect
+				fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_MyInfo{MyInfo: &mtproto.MyNodeInfo{MyNodeNum: 1}}})
+				close(fn.out)
+			} else {
+				fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_MyInfo{MyInfo: &mtproto.MyNodeInfo{MyNodeNum: 1}}})
+				fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_ConfigCompleteId{ConfigCompleteId: 7}})
+			}
+			return fn, nil
+		},
+		Now: func() time.Time { return time.Unix(2000, 0) },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Start(ctx, nil)
+	deadline := time.After(2 * time.Second)
+	for {
+		_, ok, _ := c.MyNode()
+		if ok && opens >= 2 {
+			return // survived the dead session
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("did not reconnect (opens=%d)", opens)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestClientSendTextDisconnected(t *testing.T) {
+	c := New(Config{OpenPort: func() (Port, error) { return nil, io.EOF }})
+	if err := c.SendText(1, "hi"); err == nil {
+		t.Fatal("expected not-connected error")
+	}
+	if got := c.NameFor(0x1234); got != "!00001234" {
+		t.Fatalf("NameFor fallback: %q", got)
+	}
+}
+
+func TestClientBatteryAndName(t *testing.T) {
+	fn := newFake()
+	c := New(Config{OpenPort: func() (Port, error) { return fn, nil }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Start(ctx, nil)
+	<-fn.w // want_config
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_NodeInfo{NodeInfo: &mtproto.NodeInfo{
+		Num:           9,
+		User:          &mtproto.User{ShortName: "BN"},
+		DeviceMetrics: &mtproto.DeviceMetrics{BatteryLevel: proto.Uint32(77)},
+	}}})
+	deadline := time.After(2 * time.Second)
+	for {
+		if n := c.NameFor(9); n == "BN" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("node info not processed")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	for _, n := range c.Nodes() {
+		if n.Num == 9 && n.Battery != 77 {
+			t.Fatalf("battery: %d", n.Battery)
+		}
+	}
+}

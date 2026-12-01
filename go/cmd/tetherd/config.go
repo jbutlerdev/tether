@@ -25,6 +25,7 @@ type Config struct {
 	Conversations ConversationsConfig `toml:"conversations"`
 	Web           WebConfig           `toml:"web"`
 	Radio         RadioConfig         `toml:"radio"`
+	Meshtastic    MeshtasticConfig    `toml:"meshtastic"`
 }
 
 // WebConfig is the operator web console (link state of both radios,
@@ -55,6 +56,23 @@ type MapNode struct {
 	Lon  float64 `toml:"lon"`
 }
 
+// MeshtasticConfig switches the bridge from the bespoke tether
+// frame protocol to a STOCK Meshtastic node on USB serial (the PTP
+// architecture in docs/MESHTASTIC-PTP.md). When Enabled, tetherd
+// skips the legacy frame-protocol transport entirely (it would fight
+// the Meshtastic console over the same port) and drives the board via
+// the native 0x94C3 ToRadio/FromRadio protobuf stream instead.
+type MeshtasticConfig struct {
+	Enabled bool   `toml:"enabled"`
+	Port    string `toml:"port"`
+	// Baud for the console; Meshtastic nrf52 uses 115200.
+	Baud int `toml:"baud"`
+	// M5Name is the long/short name of the handheld's Meshtastic
+	// node; when seen recently it lights the console's M5 pill.
+	// Case-insensitive substring match.
+	M5Name string `toml:"m5_name"`
+}
+
 // SerialConfig is the USB-serial port to the RAK4631 bridge.
 type SerialConfig struct {
 	Port string `toml:"port"`
@@ -74,10 +92,10 @@ type SerialConfig struct {
 // the LONG_FAST-class link (2x throughput; SF11/BW125 takes ~1 min
 // per 62 B chunk with ACK round-trips).
 type RadioConfig struct {
-	SF      int `toml:"sf"`
+	SF        int `toml:"sf"`
 	Bandwidth int `toml:"bandwidth_hz"`
-	CR      int `toml:"coding_rate"`
-	Sync    int `toml:"sync_word"`
+	CR        int `toml:"coding_rate"`
+	Sync      int `toml:"sync_word"`
 	// FrequencyHz overrides the derived channel frequency when non-zero
 	// (bridge kSetConfig payload[5..8]).
 	FrequencyHz int `toml:"frequency_hz"`
@@ -147,6 +165,7 @@ func LoadConfig(path string) (*Config, error) {
 // defaultConfig returns a Config with sane defaults.
 func defaultConfig() *Config {
 	return &Config{
+		Meshtastic: MeshtasticConfig{Baud: 115200, M5Name: "MVS"},
 		Serial: SerialConfig{
 			Port: "/dev/ttyACM0",
 			Baud: 921600,

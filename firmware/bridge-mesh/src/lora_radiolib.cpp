@@ -38,12 +38,82 @@ extern uint8_t (*g_probe_status)();
 // transceiver's own 3V3 rail enable, meshtastic variant.h); toggling
 // it is a real power-on reset of the radio. 34 = PIN_3V3_EN (carrier
 // rail) is left alone: cutting it also kills the MCU's sense rails.
+// main.cpp's WDT instance pointer (null when WDT is compiled out).
+extern "C" volatile uint32_t *g_wdt;
+
+// Last radio activity (air or FIFO): heal uses this to avoid nuking a
+// chip that is mid-preamble / mid-transfer. Updated on every transmit
+// and every successful readData.
+static uint32_t g_last_radio_act = 0;
+
+// Direct FEM control (RAK WisBlock): pin 37 = RXEN/POWER_EN, pin 39 =
+// TXEN. RadioLib with Dio2-as-RF-switch defers switch control to the
+// chip's DIO2 and never drives the pin table — and the chip's DIO2
+// switch config alone has left this board's FEM permanently in one
+// position: TX reaches the air, RX front end never opens (GetIrqStatus
+// 0x0000 through every RadioLib arming variant tried 2026-12-01).
+// Drive the FEM by hand around every radio phase instead.
+static void FemRx() {
+  pinMode(39, OUTPUT); digitalWrite(39, LOW);
+  pinMode(37, OUTPUT); digitalWrite(37, HIGH);
+}
+static void FemTx() {
+  pinMode(37, OUTPUT); digitalWrite(37, LOW);
+  pinMode(39, OUTPUT); digitalWrite(39, HIGH);
+}
+
+// Transient-catch counters: IRQ status bits latched since last dump +
+// DIO1 rising edges seen by the pump (dumps every 10 s would miss a
+// pulse that fires-and-clears between them).
+uint32_t g_irq_seen = 0;       // OR of all getIrqFlags() values
+uint32_t g_reirq = 0;          // SetDioIrqParams re-asserts issued
+uint32_t g_dio1_edges = 0;     // DIO1 low->high transitions in Receive
+extern "C" void tether_note_dio1_edge() { g_dio1_edges++; }
+
+#ifndef TETHER_HEAL_MS
+#define TETHER_HEAL_MS 4000000000u  // EXPERIMENT: heal fully disabled
+#endif
+
+// Hang forensics: GPREGRET (0x4000006C) survives NVIC_SystemReset and
+// WDT resets, so the phase marker written before every potentially
+// blocking call is readable after the next boot. loop() prints + clears
+// it on boot when a WDT reset is suspected.
+#define TETHER_GPREGRET (*(volatile uint32_t *)0x4000006Cu)
+void tether_mark(uint32_t m) { TETHER_GPREGRET = m; }
+
+// Rate-capped diagnostics: TinyUSB CDC printf BLOCKS when the IN FIFO
+// is full and the host drains slowly — with verbose on this froze the
+// RX pump mid-Receive (2026-12-01: dead at RX calls 235007; only the
+// WDT recovered it). DROP diagnostics rather than stall the loop:
+// token bucket ~= 250 B/s, so the pump can never be hostage to USB.
+#define BR_PRINT(...)                                                        \
+  do {                                                                       \
+    static uint32_t s_bt_tok = 0, s_bt_last = 0;                             \
+    uint32_t _n = millis();                                                  \
+    if (_n - s_bt_last > 200) { s_bt_tok += 5; s_bt_last = _n; }             \
+    if (s_bt_tok >= 1) { s_bt_tok -= 1; Serial.printf(__VA_ARGS__); }        \
+  } while (0)
+
 static void RadioPowerCycle() {
-  pinMode(37, OUTPUT);
-  digitalWrite(37, LOW);
-  delay(50);
-  digitalWrite(37, HIGH);
-  delay(100);  // rail settle + chip POR
+  // 37 = SX126X_POWER_EN (also wired to the FEM RXEN on RAK boards —
+  // RadioLib re-derives its switch state at begin()), 34 = PIN_3V3_EN
+  // (the carrier rail that actually feeds the module). Cycle BOTH:
+  // 37 alone left the chip SPI-dead across 37 consecutive recoveries.
+  // ONLY pin 37. Toggling 34 (PIN_3V3_EN) on the WisBlock carrier
+  // never brought the rail back up on this board — the chip stayed
+  // SPI-dead (ver=ff) forever after (2026-12-01 field evidence).
+  // The carrier rail must stay up; only the transceiver enable cycles.
+  // Power-cycle by ENABLE-TOGGLE is BANNED: pulling 37 LOW latches the
+  // WisBlock module regulator into a dead state that survives RST +
+  // MCU reset + re-enumeration (the "unrecoverable chip" of 2026-12-01
+  // — ver=ff forever; only VBUS removal cleared it). Keep the enable
+  // asserted and let the RST pulse + SPI re-init + full Configure
+  // replay do the recovery, which is also exactly what the chip needs
+  // (its RF state resets on RST; the earlier "RST insufficient"
+  // conclusion was drawn while 34 was simultaneously bricked).
+  // Pin 37 untouched (see Configure): driving it — in ANY direction —
+  // is either the de-sensitiser or the regulator-killer. Nothing to do
+  // here except let the caller's RST pulse + Configure replay work.
 }
 
 namespace tether::bridge { class RadioLibBackend; }
@@ -105,7 +175,13 @@ uint8_t ToRadioLibCr(CodingRate cr) { return static_cast<uint8_t>(cr); }
 // (output-power table, PA settings, calibrations): TX completed, RX
 // was stone deaf. Same silent-deaf signature as the rxg bug, one
 // layer deeper.
-class SX1262Tether : public SX1261 {
+// Stock Meshtastic drives this board with the SX1262 driver class
+// (SX126xInterface<SX1262>) and receives fine; our SX1261-class build
+// began, calibrated, armed — and never raised a single correlator
+// IRQ in any configuration. Same silicon, but the Meshtastic-proven
+// driver class is SX1262 (it only differs in PA/OCP ceilings; the
+// 1261 PA ceiling is enforced by setOutputPower clamping anyway).
+class SX1262Tether : public SX1262 {
 public:
   uint8_t Status(){ return getStatus(); }
   int16_t ReadRegPub(uint16_t a, uint8_t* d, uint8_t n){ return readRegister(a, d, n); }
@@ -118,8 +194,10 @@ public:
   // "TX st=0 but nothing on air" failure that blackholed every
   // tetherd-relayed ACK after the bridge's first delivered RX.
   int16_t ClearIrqPub(){ return clearIrqStatus(); }
-  using SX1261::SX1261;  // inherit ctors
-  using SX1261::setFrequencyRaw;
+  int16_t pubSetDioIrqParams(uint16_t irq, uint16_t dio1, uint16_t dio2 = 0, uint16_t dio3 = 0)
+    { return this->setDioIrqParams(irq, dio1, dio2, dio3); }
+  using SX1262::SX1262;  // inherit ctors
+  using SX1262::setFrequencyRaw;
 };
 
 class RadioLibBackend : public RadioBackend {
@@ -172,7 +250,7 @@ public:
       // No explicit RX re-arm: the bridge re-invokes receive()
       // every ~12 ms and that re-applies the new packet params.
       int s_rx = RADIOLIB_ERR_NONE;
-      Serial.printf("[BR] reconfig sf=%d bw=%d cr=%d sync=%02x st=%d/%d/%d/%d/%d/%d/%d\n",
+      BR_PRINT("[BR] reconfig sf=%d bw=%d cr=%d sync=%02x st=%d/%d/%d/%d/%d/%d/%d\n",
                     (int)preset.spread_factor, (int)preset.bandwidth_hz,
                     (int)preset.coding_rate, (int)preset.sync_word,
                     s_bw, s_sf, s_cr, s_sy, s_pw, s_fr, s_rx);
@@ -188,7 +266,7 @@ public:
       g_self = this; g_probe_status = probe_status_impl; g_probe_ver = probe_ver_impl;
       uint8_t v = module_.SPIreadRegister(0x0320);
       uint8_t st = module_.SPIreadRegister(0xC0);
-      Serial.printf("[BR] SPI probe: ver=%02x status=%02x\n",
+      BR_PRINT("[BR] SPI probe: ver=%02x status=%02x\n",
                     (unsigned)v, (unsigned)st);
     }
     preset_ = clamped;
@@ -209,6 +287,34 @@ public:
     // tcxoVoltage, useRegulatorLDO). The newer ConfigLoRa_t path
     // returned SPI_CMD_FAILED (-2) on this board from the very first
     // command; meshtastic itself uses this legacy shape.
+    auto wdtFeed = []() { if (g_wdt) g_wdt[0x600 / 4] = 0x6E524635u; };
+    wdtFeed();
+    // Power pins before any SPI (meshtastic rak4631 variant.h):
+    //   34 = PIN_3V3_EN (carrier rail feeding the module) — drive HIGH
+    //        and NEVER LOW: a LOW pulse latches the regulator off and it
+    //        does not come back without MCU-free VBUS removal (proved the
+    //        hard way 2026-12-01: chip SPI-dead ver=ff for an entire
+    //        session after a recovery path toggled it).
+    //   37 = SX126X_POWER_EN (module enable / FEM RXEN shared) — RadioLib
+    //        re-derives its DIO2-as-RF-switch state at begin(), so the
+    //        heal path may pulse it for a chip POR.
+    pinMode(34, OUTPUT); digitalWrite(34, HIGH);
+    // 37 = SX126X_POWER_EN *shared with the FEM RXEN*. Power it up,
+    // then RELEASE the pin (high-Z): on this carrier the SX1261/FEM
+    // drives RXEN itself (DIO2-as-RF-switch topology). Pin-37 clamped
+    // HIGH by us puts the FEM in permanent RX/TX bias and left the
+    // bridge RX deaf (nrssi pinned at -116 floor while the MVS heard
+    // the bridge at -74 — asymmetric, 2026-12-01).
+    // DO NOT TOUCH 37 (2026-12-01, final): Meshtastic's rak4631
+    // variant declares SX126X_POWER_EN (37) but NEVER drives it — the
+    // Semtech module self-powers from the carrier 3V3 (34). Any output
+    // drive on 37 de-sensitises the RX front-end (it is shared with
+    // the FEM RX/LNA gate): OUTPUT HIGH gave nrssi -116/-124 floor +
+    // ZERO preamble locks (irq 0x0327 stayed 0) while the MVS heard
+    // the bridge at -74; high-Z gave the same floor. Leave it exactly
+    // as the silicon ships: undriven. The LOW pulses of the old
+    // "RailPowerCycle" additionally latched the regulator dead (see
+    // RadioPowerCycle). Only pin 34 (carrier rail) is ours to assert.
     int16_t bst = radio_.begin(freq_mhz_,
                                (float)preset_.bandwidth_hz / 1000.0f,
                                (uint8_t)preset_.spread_factor,
@@ -224,16 +330,16 @@ public:
       // own pins say? BUSY stuck HIGH = chip locked mid-command or
       // unpowered. Post-reset status 0x22-ish = chip alive at POR.
       pinMode(46, INPUT); pinMode(47, INPUT); pinMode(42, INPUT);
-      Serial.printf("[BR] GPIO busy=%d dio1=%d nss=%d\n",
+      BR_PRINT("[BR] GPIO busy=%d dio1=%d nss=%d\n",
                     digitalRead(46), digitalRead(47), digitalRead(42));
       pinMode(38, OUTPUT);
       digitalWrite(38, LOW); delayMicroseconds(200); digitalWrite(38, HIGH);
       delay(10);
-      Serial.printf("[BR] post-reset busy=%d dio1=%d status=%02x\n",
+      BR_PRINT("[BR] post-reset busy=%d dio1=%d status=%02x\n",
                     digitalRead(46), digitalRead(47),
                     (unsigned)radio_.Status());
     }
-    Serial.printf("[BR] begin st=%d f=%.2f sf=%d cr=%d bw=%.0f sync=%02x\n",
+    BR_PRINT("[BR] begin st=%d f=%.2f sf=%d cr=%d bw=%.0f sync=%02x\n",
                   (int)bst, (double)freq_mhz_, (int)preset_.spread_factor,
                   (int)preset_.coding_rate, (double)((float)preset_.bandwidth_hz/1000.0f),
                   (unsigned)preset_.sync_word);
@@ -243,8 +349,10 @@ public:
     if (bst != RADIOLIB_ERR_NONE) {
       for (int retry = 1; retry <= 3 && bst != RADIOLIB_ERR_NONE; retry++) {
         delay(50);
+        wdtFeed();
         SPI.begin();
         delay(20);
+        wdtFeed();
         bst = radio_.begin(freq_mhz_,
                            (float)preset_.bandwidth_hz / 1000.0f,
                            (uint8_t)preset_.spread_factor,
@@ -254,7 +362,7 @@ public:
                            (uint16_t)16,
                            /*tcxoVoltage=*/1.8f,
                            /*useRegulatorLDO=*/false);
-        Serial.printf("[BR] retry %d st=%d\n", retry, (int)bst);
+        BR_PRINT("[BR] retry %d st=%d\n", retry, (int)bst);
       }
       g_begin_st = bst;
     }
@@ -264,29 +372,25 @@ public:
     // chip transmits internally but the antenna switch stays closed —
     // packets never reach the air (observed: kTxDone with M5 silent).
     {
-      // EXACT Meshtastic order/args (SX126xInterface.cpp:119-173):
-      // setCurrentLimit BEFORE setDio2AsRfSwitch; RX gain boosted=true;
-      // no setCRC call (RadioLib defaults CRC ON in begin).
-      int16_t r2 = radio_.setCurrentLimit(0.14f);
-      int16_t r1 = radio_.setDio2AsRfSwitch(true);
-      // NOT verbatim-Meshtastic after all: Meshtastic GATES this behind
-      // board.use_rf_boost, which rak4631 does not set. Worse, our
-      // silicon is SX1261 (wire truth: 0x0320 = "SX1261 V2D 2D02"),
-      // where this SX1262-only register write kills the RX LNA — TX
-      // completes fine, RX is permanently deaf, every status byte
-      // otherwise healthy. Caused 24h of mutual silence on both boards.
-      int16_t r3 = RADIOLIB_ERR_NONE; // radio_.setRxBoostedGainMode(true)
-      int16_t r4 = module_.SPIsetRegValue(0x8B5, 0x01, 0, 0);
-      int16_t r5 = RADIOLIB_ERR_NONE; // setCRC: RadioLib defaults CRC ON
-      Serial.printf("[BR] rfsw=%d ocp=%d rxg=%d reg8b5=%d crc=%d\n",
-                    (int)r1,(int)r2,(int)r3,(int)r4,(int)r5);
+      // Meshtastic SX126xInterface::init() sequence, byte-faithful
+      // (src/mesh/SX126xInterface.cpp:119-175 + resetAGC 440-466).
+      // The pieces our hand-rolled init never issued: FULL silicon
+      // calibration + calibrateImage(f) for the ACTUAL band. Uncalibrated
+      // RC + image-reject trim leaves RX 20-40 dB desensitised while TX
+      // works perfectly - exactly the one-way link this board showed for
+      // a week, while stock Meshtastic on the same hardware rx'd 8
+      // packets in 60 s (proved 2026-12-01).
+      int16_t rc1 = radio_.setCurrentLimit(0.14f);
+      int16_t rc2 = radio_.setDio2AsRfSwitch(true);
+      int16_t rc3 = radio_.setRxBoostedGainMode(true);  // Meshtastic default TRUE (NodeDB.cpp:585) — "boosted kills 1261 RX" (old TRAP #10) was wrong
+      int16_t rc4 = module_.SPIsetRegValue(0x8B5, 0x01, 0, 0);
+      int16_t rc5 = radio_.setCRC(2);  // RADIOLIB_SX126X_LORA_CRC_ON
+      int16_t rc6 = RADIOLIB_ERR_NONE;  // calibrate(0x7F): not public in vendored RadioLib 7.6
+      int16_t rc7 = radio_.calibrateImage(freq_mhz_);
+      module_.setRfSwitchState(RADIOLIB_MODEM_LORA);  // apply the RF-switch table now that Dio2 is configured
+      BR_PRINT("[BR] MESHINIT ocp=%d dio2=%d boost=%d r8b5=%d crc=%d cal=%d cali=%d\n",
+               (int)rc1, (int)rc2, (int)rc3, (int)rc4, (int)rc5, (int)rc6, (int)rc7);
     }
-    // NB: no post-begin setTCXO()! The 1.8 V DIO3-TCXO setup is done
-    // INSIDE begin() (tcxoVoltage arg). A second setTCXO() re-issues
-    // SetDio3AsTcxo after the chip is live and wedges it: BUSY sticks
-    // high, every later command fails instantly (-2) at ~8k calls/s.
-    int16_t tst = RADIOLIB_ERR_NONE; g_tcxo_st = tst;
-    Serial.printf("[BR] tcxo st=%d\n", (int)tst);
     g_radio_ready = true;  // Step() may now touch the radio
     begun_ = true;         // begin() is once-per-power-cycle; later
                            // Configure() calls take the safe setter path
@@ -330,11 +434,12 @@ public:
     // A latched-high DIO1 fakes immediate TxDone (see ClearIrqPub).
     if (digitalRead(pin_dio1_) == HIGH) {
       radio_.clearIrq(RADIOLIB_SX126X_IRQ_ALL);
-      Serial.printf("[BR] TX pre-clear dio1\\n");
+      BR_PRINT("[BR] TX pre-clear dio1\\n");
     }
+    g_last_radio_act = millis();
     int16_t st = radio_.transmit(buf.data(), buf.size());
     const uint32_t el = (uint32_t)(millis() - t0);
-    Serial.printf("[BR] TX st=%d len=%u sf=%d bw=%d freq=%.1f el=%u\n", (int)st,
+    BR_PRINT("[BR] TX st=%d len=%u sf=%d bw=%d freq=%.1f el=%u\n", (int)st,
                   (unsigned)buf.size(), (int)preset_.spread_factor,
                   (int)preset_.bandwidth_hz, freq_mhz_, (unsigned)el);
     // PHANTOM-TX SENTINEL: a real SF11 frame is ≥ 1 s of airtime and
@@ -346,7 +451,7 @@ public:
     // stuck chip: RST (POR) + full bring-up replay. The radio task
     // re-sends the chunk on its own ACK timeout.
     if (st == RADIOLIB_ERR_NONE && el < 500) {
-      Serial.println("[BR] PHANTOM TX: power-cycle+rst+reinit");
+      BR_PRINT("[BR] PHANTOM TX: power-cycle+rst+reinit");
       RadioPowerCycle();
       SPI.end(); delay(2); SPI.begin();
       g_tx_phantom++;
@@ -363,6 +468,7 @@ public:
   // Diagnostics for the alive line: last raw receive() status.
   std::optional<std::vector<uint8_t>> Receive_diag(uint32_t timeout_ms) {
     g_rx_calls++;
+    tether_mark(0x52000000u | (g_rx_calls & 0xFFFFu));  // pump alive
     uint8_t buf[256];
     int state = radio_.receive(buf, sizeof(buf), timeout_ms);
     g_rx_last_st = (int16_t)state;
@@ -370,6 +476,7 @@ public:
     const size_t len = radio_.getPacketLength(false);
     if (len == 0 || len > sizeof(buf)) return std::nullopt;
     g_rx_hits++;
+    g_last_radio_act = millis();
     return std::vector<uint8_t>(buf, buf + len);
   }
   std::optional<std::vector<uint8_t>> Receive(uint32_t timeout_ms) override {
@@ -382,6 +489,13 @@ public:
     // pending), readData at the packet boundary, re-arm there only.
     (void)timeout_ms;
     g_rx_calls++;
+    tether_mark(0x52000000u | (g_rx_calls & 0xFFFFu));  // pump alive
+    {  // DIO1 edge catch (poll-rate limited; enough to prove liveness)
+      static uint8_t s_dio1_prev = 0;
+      uint8_t now_lv = (uint8_t)digitalRead(pin_dio1_);
+      if (now_lv && !s_dio1_prev) g_dio1_edges++;
+      s_dio1_prev = now_lv;
+    }
     // SCHEDULED SELF-HEAL: the SX1261 on this board deterministically
     // enters an RF-frozen state 2-6 min after every bring-up (no
     // preamble lock, RSSI pinned at -124 floor, stale FIFO re-reads,
@@ -391,38 +505,113 @@ public:
     // periodic POR + full bring-up replay every 2 minutes. Cost: one
     // ~50 ms blind window per 120 s, far cheaper than 100 % deafness.
     {
+      // Cadence: the hang/freeze lands ~30-100 s after bring-up, so
+      // the replay must be FASTER than the failure. 25 s.
+      tether_mark(0x52484548u);  // "HEAL": self-heal entry
       static uint32_t s_heal = millis();
-      if ((uint32_t)(millis() - s_heal) > 120000) {
+      // Idle-gated: a heal mid-transfer destroys every in-flight chunk
+      // (observed: MVS pinned at chunk 0 forever, outbox=199, because
+      // a 25 s POR cadence clobbered each multi-chunk uplink). Only
+      // heal when the chip has seen NO air activity for 3 s; a live
+      // session defers the heal indefinitely, which is exactly right —
+      // the heal exists for the deaf-idle state, not for the working
+      // state.
+      if ((uint32_t)(millis() - s_heal) > TETHER_HEAL_MS &&
+          (uint32_t)(millis() - g_last_radio_act) > 3000) {
         s_heal = millis();
-        Serial.println("[BR] SELFHEAL: periodic rst+reinit");
-        pinMode(38, OUTPUT);
-        digitalWrite(38, LOW); delayMicroseconds(300);
-        digitalWrite(38, HIGH); delay(10);
-        SPI.end(); delay(2); SPI.begin();  // SPIM re-init: must pair
-                      // end()+begin() (begin() alone on a started SPIM
-                      // deadlocks nrfx — observed 2026-11-30 hang)
-        begun_ = false;
+        Serial.println("[BR] RESETAGC: Meshtastic-style recal+rearm");
+        // Meshtastic's resetAGC (SX126xInterface.cpp resetAGC): standby,
+        // calibrateImage(f), re-assert dio2-switch/boosted-gain/0x8B5,
+        // re-arm. NO RST pulse, NO rail toggling — those were our
+        // inventions and the source of every "unrecoverable chip" of
+        // 2026-12-01. Stock Meshtastic never touches the chip harder
+        // than this and rx's fine on the same hardware.
+        (void)radio_.standby();
+        (void)radio_.calibrateImage(freq_mhz_);
+        (void)radio_.setDio2AsRfSwitch(true);
+        (void)radio_.setRxBoostedGainMode(true);
+        (void)module_.SPIsetRegValue(0x8B5, 0x01, 0, 0);
         rx_armed_ = false;
-        Configure(preset_);
         g_rst_pulses++;
         return std::nullopt;
       }
     }
+    // Chip-state DUMP (every ~10 s of pump): pure observation, no
+    // recovery actions — the recovery-coupled probe was trigger-happy,
+    // but flying without chip ground truth was worse. While armed, the
+    // truth of "is the chip actually in RX" lives in the IRQ status
+    // (0x0800 hi/lo) + version + packet-mutable regs.
+    {
+      static uint32_t s_dump = 0;
+      uint32_t dn = millis();
+      if (g_verbose && (uint32_t)(dn - s_dump) > 10000) {
+        s_dump = dn;
+        uint8_t v1 = 0;
+        radio_.ReadRegPub(0x0320, &v1, 1);
+        // RadioLib's own GetIrqStatus path (the raw 0x0800/0x0908 reads
+        // were fictional addresses - meaningless). If the chip ever
+        // raises PREAMBLE_DETECTED/SYNC/HEADER/RXDONE while armed, it
+        // shows here; DIO1 staying low alongside nonzero irq proves the
+        // break is the IRQ->DIO1 wiring, not the correlator.
+        // GetIrqStatus is the ONLY chip command that is safe while the
+        // transceiver is live in RX. getRSSI(true)/getSNR() here issued
+        // GetPacketStatus mid-RX and DEADLOCKED the BUSY line
+        // ("GPIO pre-transfer timeout" storm, chip pinned dead busy=1)
+        // — and with hindsight, every "the chip dies ~60 s into each
+        // session" symptom this week was diagnostic code doing exactly
+        // this. Never command a live SX126x except GetIrqStatus.
+        const uint16_t irq16 = (uint16_t)radio_.getIrqFlags();
+        g_irq_seen |= irq16;
+        // RAW payload RSSI (command 0x15): reads the receiver's
+        // wideband RSSI independent of the LoRa correlator. Safe ONLY
+        // in STB3: if the chip is live in RX this read BUSY-deadlocks,
+        // so unarm first (SetStandby), read, and let the next pump
+        // iteration re-arm. Answers "is energy at the frontend" vs
+        // "correlator not locking" — invisible any other way.
+        uint8_t raw_rssi = 0;
+        {
+          (void)radio_.standby();
+          const int16_t rs = module_.SPIreadStream(0x15, &raw_rssi, 1);
+          if (rs != RADIOLIB_ERR_NONE) raw_rssi = 0xFF;
+          rx_armed_ = false;   // re-arm next iteration
+          delay(2);
+        }
+        // Live modem truth from the chip (GetPacketParams/GetPacketState
+        // style register reads — 0x0800 block is read-only status and
+        // the same GetIrqStatus-class of safe while RX per Meshtastic's
+        // own hot-path usage): sf/bw/cr/sync as the chip has them.
+        uint8_t lsw = 0, lsf = 0, lbw = 0, lcr = 0, lld = 0;
+        radio_.ReadRegPub(0x0989, &lsf, 1);   // ModParams1: SF
+        radio_.ReadRegPub(0x098A, &lbw, 1);   // ModParams2: BW<<4 | CR
+        radio_.ReadRegPub(0x098B, &lld, 1);   // LowDataRateOptimization
+        radio_.ReadRegPub(0x098C, &lsw, 1);   // SyncWordMsb
+        Serial.printf("[BR] MODEMDUMP sf=%02x mp2=%02x ldro=%02x sw=%02x\n",
+                      (unsigned)lsf, (unsigned)lbw, (unsigned)lld, (unsigned)lsw);
+        Serial.printf("[BR] CHIPDUMP v=%02x irq=%04x seeni=%04x edges=%u rawrssi=%d(%d dBm) dio1=%d armed=%d st=%d hits=%u\n",
+                      (unsigned)v1, irq16, (unsigned)g_irq_seen, (unsigned)g_dio1_edges,
+                      (int)raw_rssi, (int)-(int)raw_rssi / 2,
+                      (int)digitalRead(pin_dio1_),
+                      (int)rx_armed_, (int)g_rx_last_st, g_rx_hits);
+      }
+    }
     if (g_verbose && g_rx_calls % 5000 == 7) {
-      Serial.printf("[BR] RXC calls=%u armed=%d arm_ms=%u now=%u dio1=%d wd=%u\n",
+      BR_PRINT("[BR] RXC calls=%u armed=%d arm_ms=%u now=%u dio1=%d wd=%u\n",
                     g_rx_calls, (int)rx_armed_, (unsigned)arm_ms_, (unsigned)millis(),
                     (int)digitalRead(pin_dio1_), g_unarm_watchdog);
     }
     if (g_verbose && !rx_armed_ && (g_rx_calls % 2000 == 3)) {
-      Serial.printf("[BR] RXUNARMED calls=%u unarm_wd=%u post=%d v=%02x\n",
+      BR_PRINT("[BR] RXUNARMED calls=%u unarm_wd=%u post=%d v=%02x\n",
                     g_rx_calls, g_unarm_watchdog, (int)g_spi_post_st, (unsigned)g_spi_post_v0);
     }
     if (!rx_armed_) {
-      // Self-healing SPI probe — runs ONLY between RX windows (never
-      // mid-preamble: raw register reads while the correlator is live
-      // invite glitches).
       {
+        // SPI death probe DISABLED 2026-12-01 (trigger-happy: declared
+        // the chip dead on transient states, 37 pointless recoveries in
+        // 6 min). The scheduled self-heal above is the sole recovery
+        // driver. Code kept below behind `false` for reference.
+        if (false) {
         uint8_t v4[4] = {0,0,0,0};
+        tether_mark(0x52505244u);  // "PRRD": between-window SPI probe
         const int16_t pre = radio_.ReadRegPub(0x0320, v4, 4);
         if (pre != RADIOLIB_ERR_NONE || v4[0] != 'S') {
           SPI.end(); SPI.begin(); delay(2);
@@ -432,6 +621,15 @@ public:
             // HIGH here as a "rail re-assert"; 37 is the FEM RXEN, and
             // static-driving it fights RadioLib's per-direction
             // setRfSwitchState() — removed. The reset pulse alone is safe.
+            static uint32_t s_last_rec = 0;
+            uint32_t _rn = millis();
+            if (_rn - s_last_rec < 5000) {
+              // Throttle: an unresponsive chip makes the between-window
+              // probe fire EVERY pump iteration; 37 recovery attempts in
+              // 6 min bought nothing but churn. One attempt per 5 s.
+              return std::nullopt;
+            }
+            s_last_rec = _rn;
             RadioPowerCycle();  // real POR on the rail: RST alone
                                 // often leaves the frozen chip SPI-dead
             pinMode(38, OUTPUT);
@@ -449,7 +647,7 @@ public:
             // only land here after having just reset the chip.
             begun_ = false;
             Configure(preset_);
-            Serial.printf("[BR] chip-dead recovery: rst+full reinit post=%d v=%02x\n",
+            BR_PRINT("[BR] chip-dead recovery: rst+full reinit post=%d v=%02x\n",
                           (int)post, (unsigned)v4[0]);
           }
           g_spi_reinit++;
@@ -457,6 +655,7 @@ public:
           g_spi_post_v0 = v4[0];
         } else {
           g_spi_ok++;
+        }
         }
       }
       // BUSY GATE (root cause of the recurring chip-death): issuing
@@ -475,7 +674,7 @@ public:
           delay(1);
         }
         if (digitalRead(pin_busy_) == HIGH) {
-          Serial.println("[BR] busy-stuck: reset+reinit");
+          BR_PRINT("[BR] busy-stuck: reset+reinit");
           pinMode(38, OUTPUT);
           digitalWrite(38, LOW); delayMicroseconds(300);
           digitalWrite(38, HIGH); delay(10);
@@ -486,7 +685,24 @@ public:
           return std::nullopt;
         }
       }
-      int16_t s = radio_.startReceive(); // RX_TIMEOUT_INF, DIO1 on complete
+      // EXPLICIT IRQ flags + mask. The no-arg startReceive() relies on
+      // RADIOLIB_IRQ_RX_DEFAULT_* which, on this RadioLib/SX1261 combo,
+      // armed a chip that demodulated (reg 0x0889 PacketStatus changed
+      // 04 -> 0e as MVS retried) but whose DIO1 NEVER rose (irq status
+      // 0x0800 read 0000 forever, hits=0). Asking for preamble+header+
+      // payload+timeout explicitly restores the edge (MVS lora_sx1262
+      // arms with exactly this set and is the RX-proven board).
+      // Meshtastic arms RX with startReceiveDutyCycleAuto(preamble, 8,
+      // DEFAULT_FLAGS | PREAMBLE_DETECTED) — NOT plain startReceive()
+      // (src/mesh/RadioLibInterface.h:20 + SX126xInterface.cpp:325).
+      // Plain SetRx on this silicon/firmware pairing never raises
+      // DIO1 for any correlator milestone (GetIrqStatus == 0x0000
+      // across every test today); duty-cycle RX is the field-proven
+      // path on identical RAK4631 hardware.
+      int16_t s = radio_.startReceiveDutyCycleAuto(
+          16, 8,
+          RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED),
+          RADIOLIB_IRQ_RX_DEFAULT_MASK  | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED));
       g_rx_last_st = (int16_t)s;
       if (s != RADIOLIB_ERR_NONE) {
         delay(5);
@@ -494,9 +710,22 @@ public:
       }
       rx_armed_ = true;
       arm_ms_ = millis();
+      reirq_ms_ = arm_ms_ + 250;   // verify IRQ->DIO1 wiring soon after
       return std::nullopt;
     }
     if (digitalRead(pin_dio1_) == LOW) {
+      // 250 ms after arming, if DIO1 has done nothing, re-assert the
+      // chip's IRQ->DIO1 wiring DIRECTLY (raw chip bits through the
+      // SetDioIrqParams command - bypasses RadioLib's enum mapping
+      // entirely). Once per arm window.
+      if (reirq_ms_ && (uint32_t)(millis() - arm_ms_) > 250) {
+        reirq_ms_ = 0;
+        // irqMask = RXDONE(0x02)|PREAMB(0x04)|SYNC(0x08)|HDRVAL(0x10)|HDRE(0x20)|CRC(0x40)
+        // dio1Mask = same set so any correlator milestone keys DIO1.
+        const uint8_t p[8] = {0x08, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00};
+        module_.SPIwriteStream(0x08 /* SetDioIrqParams */, p + 1, 7);
+        g_reirq++;
+      }
       if ((uint32_t)(millis() - arm_ms_) > 30000) {
         rx_armed_ = false; // watchdog: DIO1 never fired
         g_unarm_watchdog++;
@@ -506,6 +735,7 @@ public:
     }
     uint8_t buf[256];
     const size_t len = radio_.getPacketLength(false); // MUST precede readData
+    g_last_radio_act = millis();
     const int state = radio_.readData(
         buf, (len > 0 && len <= sizeof(buf)) ? len : sizeof(buf));
     rx_armed_ = false; // re-arm at the packet boundary
@@ -518,6 +748,7 @@ public:
     }
     g_last_rssi = radio_.getRSSI();
     g_rx_hits++;
+    g_last_radio_act = millis();
     return std::vector<uint8_t>(buf, buf + len);
   }
 
@@ -536,7 +767,8 @@ private:
   int8_t pin_busy_;
   uint32_t pin_dio1_;
   bool rx_armed_ = false;   // continuous RX armed (startReceive issued)
-  uint32_t arm_ms_ = 0;     // arming timestamp for the 30 s watchdog
+  uint32_t arm_ms_ = 0;
+  uint32_t reirq_ms_ = 0;   // pending SetDioIrqParams re-assert (0 = done)     // arming timestamp for the 30 s watchdog
   Preset preset_{};
   bool begun_ = false;     // full begin() done this power cycle?
   float freq_mhz_ = 902.3f; // US915 ch 0; matches Channel::FromIndex(0)

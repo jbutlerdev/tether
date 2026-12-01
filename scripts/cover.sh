@@ -15,8 +15,9 @@
 #   - exits 2 on usage / parse error
 #
 # Excluded from coverage (intentionally not measured):
-#   - go/pkg/protocol/protocolpb/   # protobuf-generated code
-#   - go/tools/tether-loopback/      # CLI binary; main() is glue
+#   - go/pkg/protocol/protocolpb/        # protobuf-generated code
+#   - go/internal/meshtastic/mtproto/    # protobuf-generated Meshtastic wire messages
+#   - go/tools/tether-loopback/          # CLI binary; main() is glue
 #
 # Mirrors plan.md §0.3 and §1.2.
 set -euo pipefail
@@ -73,10 +74,12 @@ export GOWORK=off
 echo "==> running go test -coverprofile=$PROFILE -covermode=atomic on production packages"
 # Production packages only. We exclude:
 #   - ./pkg/protocol/protocolpb/   (generated protobuf)
+#   - ./internal/meshtastic/mtproto/ (generated protobuf — Meshtastic
+#       wire messages; regenerate via scripts/gen-mtproto.sh)
 #   - ./tools/...                  (CLI binaries; main() is glue)
 (cd "$GO_DIR" && go test -coverprofile="$PROFILE" -covermode=atomic \
-    ./pkg/protocol \
-    ./internal/...)
+    $(go list ./internal/... ./pkg/protocol | grep -v '/internal/meshtastic/mtproto$') \
+    )
 
 if [ ! -f "$PROFILE" ]; then
     echo "error: profile $PROFILE not found" >&2

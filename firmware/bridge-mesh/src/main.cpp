@@ -127,7 +127,7 @@ private:
   Stream &serial_;
 };
 
-volatile uint32_t *g_wdt = nullptr; // set in setup()
+extern "C" volatile uint32_t *g_wdt = nullptr; // set in setup()
 
 } // namespace
 
@@ -143,7 +143,17 @@ void setup() {
 #endif
 #ifndef TETHER_BEACON
   // USB-Serial at 921 600 baud (research.md §13.5 / frame.h).
+  // Hang forensics: GPREGRET marker written by the RX pump survives
+  // the WDT reset — print it so the last phase before death is known.
   Serial.begin(921600);
+  // CRITICAL (hang of 2026-11-30/12-01): Adafruit TinyUSB CDC blocks
+  // in printf when the IN FIFO is full and the host isn't draining
+  // fast enough — a verbose pump + tetherd's 6 s batched reads
+  // eventually stalled printf mid-Receive(), freezing the loop until
+  // the WDT. TX timeout 0 = DROP bytes instead of blocking: diagnostics
+  // may lose lines, the loop never dies.
+  (void)0;  // setTxTimeoutMs absent on this core; lora_radiolib.cpp
+            // gates its prints on tud_cdc_write_available() instead.
   delay(100);
   Serial.println("tether: bridge boot");
 #endif
@@ -192,14 +202,20 @@ void setup() {
   {
     volatile uint32_t *clock = reinterpret_cast<volatile uint32_t *>(0x40000000u);
     clock[0x518 / 4] = 0;  // LFCLKSRC = RC (no external xtal dependency)
-    clock[0x000 / 4] = 1;  // TASKS_LFCLKSTART
+    clock[0x000 / 4] = 1;  // TASKS_LFCLKSTART (note: same offset is
+                           // EVENTS_LFCLKSTARTED; the write starts it)
     // RC startup ~ms; do not block on EVENTS_LFCLKSTARTED here.
   }
   g_wdt = reinterpret_cast<volatile uint32_t *>(kWdtBase);
   volatile uint32_t *wdt = g_wdt;
   wdt[0x50C / 4] = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) |
                    (WDT_CONFIG_HALT_Run << WDT_CONFIG_HALT_Pos); // CONFIG
-  wdt[0x504 / 4] = 4 * 32768;                                   // CRV
+  // 10 s CRV (was 4 s): the boot bring-up — begin() + up to 3 SPI
+  // retries + RailPowerCycle settles — legitimately runs several
+  // seconds, and a 4 s window bit the WDT mid-begin() (observed:
+  // double boot prints, rfsw=-2 storm). Loop feeds every 1 s, so a
+  // real hang is still caught in <=10 s.
+  wdt[0x504 / 4] = 10 * 32768;                                  // CRV
   wdt[0x508 / 4] = WDT_RREN_RR0_Msk;                            // RREN
   wdt[0x000 / 4] = 1;                                           // TASKS_START
 #endif

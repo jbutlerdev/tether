@@ -1,0 +1,177 @@
+// adapter.go — radio.Radio implementation over a stock Meshtastic
+// node (docs/MESHTASTIC-PTP.md).
+//
+// The daemon keeps its envelope pipeline unchanged: tether envelopes
+// ride Meshtastic packets on a custom portnum (260) with the
+// protocolpb Envelope protobuf as the raw payload. TEXT_MESSAGE_APP
+// packets are surfaced via OnText for the console (the stock
+// handheld's native messages show up as transcript rows).
+
+package meshtastic
+
+import (
+	"context"
+	"errors"
+	"io"
+	"time"
+
+	mtproto "github.com/jbutlerdev/tether/go/internal/meshtastic/mtproto"
+	"github.com/jbutlerdev/tether/go/internal/radio"
+	"github.com/jbutlerdev/tether/go/internal/serial"
+	"github.com/jbutlerdev/tether/go/internal/webui"
+	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
+	"google.golang.org/protobuf/proto"
+)
+
+// TetherPortnum is the Meshtastic port our envelopes ride (custom
+// range; stock nodes ignore unknown portnums).
+const TetherPortnum = mtproto.PortNum(260)
+
+// BridgeCfg configures a Bridge.
+type BridgeCfg struct {
+	Port string
+	Baud int
+	// Now overrides the clock (tests).
+	Now func() time.Time
+	// OnText is called for every TEXT_MESSAGE_APP packet received
+	// (may be nil).
+	OnText func(from uint32, fromName, text string)
+}
+
+// Bridge implements radio.Radio over one attached Meshtastic node.
+type Bridge struct {
+	cfg      BridgeCfg
+	client   *Client
+	pkts     chan Packet
+	textSink func(from uint32, fromName, text string)
+}
+
+// SetTextSink installs (or replaces) the TEXT_MESSAGE_APP sink after
+// construction — the webui bus only exists once the daemon is built.
+func (b *Bridge) SetTextSink(fn func(from uint32, fromName, text string)) {
+	b.textSink = fn
+}
+
+// NewBridge opens the console and starts the client loop. The port
+// must not be held by anything else (tetherd's legacy frame
+// transport is skipped when Meshtastic mode is on).
+func NewBridge(cfg BridgeCfg) (*Bridge, error) {
+	if cfg.Baud == 0 {
+		cfg.Baud = 115200
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	b := &Bridge{cfg: cfg, pkts: make(chan Packet, 32)}
+	b.client = New(Config{
+		OpenPort: func() (Port, error) {
+			p, err := serial.OpenSerialPort(cfg.Port, cfg.Baud)
+			if err != nil {
+				return nil, err
+			}
+			return p, nil
+		},
+		Now: cfg.Now,
+	})
+	return b, nil
+}
+
+// Client exposes the underlying client for console polling.
+func (b *Bridge) Client() *Client { return b.client }
+
+// Init waits for the want_config handshake (my_info +
+// config_complete) so callers can treat "Init ok" as "board alive".
+func (b *Bridge) Init(ctx context.Context, _ radio.Preset) error {
+	go func() {
+		_ = b.client.Start(context.Background(), func(p Packet) {
+			switch p.Portnum {
+			case uint32(mtproto.PortNum_TEXT_MESSAGE_APP):
+				if b.cfg.OnText != nil || b.textSink != nil {
+					name := b.client.NameFor(p.From)
+					if b.cfg.OnText != nil {
+						b.cfg.OnText(p.From, name, string(p.Payload))
+					}
+					if b.textSink != nil {
+						b.textSink(p.From, name, string(p.Payload))
+					}
+				}
+			case uint32(TetherPortnum):
+				select {
+				case b.pkts <- p:
+				default: // drop on overflow; envelope retransmits recover
+				}
+			}
+		})
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if num, ok, _ := b.client.MyNode(); num != 0 && ok {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("meshtastic: handshake timeout (no config_complete)")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// Send hands a tether envelope to the node as a Meshtastic packet.
+func (b *Bridge) Send(ctx context.Context, env *protocolpb.Envelope) error {
+	blob, err := proto.Marshal(env)
+	if err != nil {
+		return err
+	}
+	var to uint32
+	if t := env.GetTargetId(); t != nil {
+		to = t.GetValue()
+	}
+	if to == 0xFFFF {
+		to = 0 // broadcast
+	}
+	return b.client.SendRaw(to, TetherPortnum, blob)
+}
+
+// Receive returns the next tether envelope.
+func (b *Bridge) Receive(ctx context.Context) (*protocolpb.Envelope, error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, io.EOF
+		case p := <-b.pkts:
+			var env protocolpb.Envelope
+			if err := proto.Unmarshal(p.Payload, &env); err != nil {
+				continue
+			}
+			return &env, nil
+		}
+	}
+}
+
+// SetChannel is a no-op: air parameters belong to the Meshtastic
+// node's own config (region/channel), not the daemon.
+func (b *Bridge) SetChannel(ctx context.Context, ch radio.Channel) error { return nil }
+
+// Close is idempotent; the client loop stops when the port closes.
+func (b *Bridge) Close() error { return nil }
+
+// RadioNodes converts the node DB for the web console.
+func (b *Bridge) RadioNodes(stale time.Duration) []webui.RadioNode {
+	now := b.cfg.Now()
+	out := []webui.RadioNode{}
+	for _, n := range b.client.Nodes() {
+		rn := webui.RadioNode{
+			Num: n.Num, Name: n.LongName, Short: n.ShortName,
+			SNR: n.SNR, Battery: n.Battery, Lat: n.Lat, Lon: n.Lon,
+			LastHeard: n.LastHeard,
+			Alive:     !n.LastHeard.IsZero() && now.Sub(n.LastHeard) <= stale,
+		}
+		out = append(out, rn)
+	}
+	return out
+}
+
+var _ radio.Radio = (*Bridge)(nil)

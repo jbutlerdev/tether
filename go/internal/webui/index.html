@@ -94,6 +94,11 @@
     <div class="kv" id="m5-kv"></div>
   </div>
   <div class="card">
+    <h2>Meshtastic nodes</h2>
+    <span class="pill err" id="mesh-pill">…</span>
+    <div class="kv" id="mesh-kv"></div>
+  </div>
+  <div class="card">
     <h2>STT (Parakeet)</h2>
     <span class="pill warn" id="stt-pill">…</span>
     <div class="kv" id="stt-kv"></div>
@@ -299,6 +304,18 @@ async function tick() {
   kv($('m5-kv'), [
     ['last heard', ago(m.last_heard_at)], ['envelopes', m.envelopes_recv],
     ['last type', m.last_msg_type || '—']]);
+
+  // Live Meshtastic node DB ([meshtastic].enabled mode).
+  const rn = s.radio_nodes || [];
+  if (rn.length || s.bridge.port) {
+    const aliveN = rn.filter(n => n.alive).length;
+    pill($('mesh-pill'), aliveN ? 'ok' : 'err',
+         aliveN ? aliveN + ' alive' : (rn.length ? 'stale' : 'none'));
+    kv($('mesh-kv'), rn.slice(0, 8).map(n =>
+      [n.name || ('!' + n.num.toString(16)),
+       (n.alive ? '● ' : '○ ') + (n.snr ? 'snr ' + n.snr.toFixed(1) + ' ' : '') +
+       (n.battery >= 0 ? n.battery + '% ' : '') + ago(n.last_heard)]));
+  }
 
   const st = s.stt;
   pill($('stt-pill'), st.healthy ? 'ok' : 'err', st.healthy ? 'healthy' : 'down');

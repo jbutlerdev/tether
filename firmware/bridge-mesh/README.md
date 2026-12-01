@@ -1,5 +1,12 @@
 # bridge-mesh — Tether RAK4631 bridge on Meshtastic's proven build stack
 
+> **⚠️ FROZEN (2026-12-01).** The bridge is now a **stock Meshtastic
+> node** driven by tetherd's native Go protobuf client — see
+> [`docs/MESHTASTIC-PTP.md`](../../docs/MESHTASTIC-PTP.md). This
+> hand-rolled RadioLib application is kept for archaeology only (its
+> traps are documented in `docs/HARDWARE-DEBUG.md`); it is no longer
+> the deploy path and should not be flashed for new setups.
+
 The bridge app (serial ↔ SX1262 LoRa pass-through) rebuilt inside
 **meshtastic/firmware @ tag `v2.7.26.54e0d8d`** — the exact commit the
 known-booting `firmware-rak4631-2.7.26.54e0d8d.uf2` was cut from. Standalone

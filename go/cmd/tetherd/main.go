@@ -35,6 +35,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -42,6 +43,7 @@ import (
 	"github.com/jbutlerdev/tether/go/internal/codec"
 	"github.com/jbutlerdev/tether/go/internal/conv"
 	"github.com/jbutlerdev/tether/go/internal/forge"
+	"github.com/jbutlerdev/tether/go/internal/meshtastic"
 	"github.com/jbutlerdev/tether/go/internal/radio"
 	"github.com/jbutlerdev/tether/go/internal/stt"
 	"github.com/jbutlerdev/tether/go/internal/tts"
@@ -84,6 +86,9 @@ type DaemonConfig struct {
 	// SerialPort is the USB-serial device behind the bridge radio
 	// (display-only; shown on the web console's bridge card).
 	SerialPort string
+	// Meshtastic carries the [meshtastic] section (PTP-over-
+	// Meshtastic mode; see docs/MESHTASTIC-PTP.md).
+	Meshtastic MeshtasticConfig
 	// Web configures the operator web console (link state of both
 	// radios, envelope traffic, STT transcripts). The zero value
 	// (empty Addr) disables the console. When enabled, the daemon
@@ -151,6 +156,18 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	if cfg.Web.Addr != "" {
 		d.bus = webui.NewBus(0, 0)
 		bridge = webui.NewTelemetryRadio(cfg.Bridge, d.bus)
+		// Meshtastic mode: native TEXT_MESSAGE_APP packets from the
+		// handheld (stock firmware, no fork needed) land in the
+		// console transcript as "Name: text" rows.
+		if DaemonMeshtastic != nil {
+			DaemonMeshtastic.SetTextSink(func(from uint32, name, text string) {
+				d.bus.RecordTranscript(webui.TranscriptEntry{
+					Time:           time.Now(),
+					ConversationID: "meshtastic",
+					Text:           name + ": " + text,
+				})
+			})
+		}
 		// The transport was opened + initialised by the wiring
 		// layer before wrapping, so the TelemetryRadio never sees
 		// the Init call — mark it live here.
@@ -247,6 +264,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.webSrv != nil {
 		goroutines++
 		go func() { errCh <- d.webSrv.Start(d.ctx) }()
+		if DaemonMeshtastic != nil {
+			goroutines++
+			go func() { errCh <- d.runMeshtasticTicker(d.ctx) }()
+		}
 	}
 
 	d.logger.Info("tetherd: running")
@@ -415,6 +436,11 @@ func (a *downlinkAdapter) Send(ctx context.Context, env *protocolpb.Envelope) er
 		a.d.cfg.AckTimeout, a.d.cfg.MaxRetry)
 }
 
+// DaemonMeshtastic is the live Meshtastic bridge when
+// [meshtastic].enabled (set by the wiring layer), else nil. The
+// console ticker polls it for the node list + M5 pill.
+var DaemonMeshtastic *meshtastic.Bridge
+
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	slog.SetDefault(logger)
@@ -444,5 +470,38 @@ func main() {
 	if err := d.Run(ctx); err != nil {
 		logger.Error("tetherd: run", "err", err)
 		os.Exit(1)
+	}
+}
+
+// runMeshtasticTicker publishes the attached Meshtastic node DB to
+// the console: the node list (RF weather + the handheld once it runs
+// Meshtastic firmware) and the M5 pill (a node whose name matches
+// [meshtastic].m5_name, heard within 10 min — the stock heartbeat
+// period is ~1 h, so "recently seen" is deliberately generous).
+func (d *Daemon) runMeshtasticTicker(ctx context.Context) error {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			nodes := DaemonMeshtastic.RadioNodes(10 * time.Minute)
+			d.bus.SetRadioNodes(nodes)
+			want := strings.ToLower(d.cfg.Meshtastic.M5Name)
+			if want == "" {
+				continue
+			}
+			for _, n := range nodes {
+				if !n.Alive {
+					continue
+				}
+				if strings.Contains(strings.ToLower(n.Name), want) ||
+					strings.Contains(strings.ToLower(n.Short), want) {
+					d.bus.RecordM5Envelope("meshtastic", n.Num)
+					break
+				}
+			}
+		}
 	}
 }

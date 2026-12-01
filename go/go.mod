@@ -3,7 +3,7 @@ module github.com/jbutlerdev/tether/go
 go 1.25.0
 
 require (
-	google.golang.org/protobuf v1.36.11
+	google.golang.org/protobuf v1.36.12
 	maunium.net/go/mautrix v0.20.0
 )
 

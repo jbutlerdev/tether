@@ -44,6 +44,22 @@ type TranscriptEntry struct {
 	Error          string    `json:"err,omitempty"`
 }
 
+// RadioNode is one live node as seen by the attached Meshtastic
+// bridge (the PTP-over-Meshtastic architecture, docs/MESHTASTIC-PTP.md):
+// the handheld shows up here the moment its firmware speaks
+// Meshtastic; neighbour mesh nodes appear too (useful RF weather).
+type RadioNode struct {
+	Num       uint32    `json:"num"`
+	Name      string    `json:"name"`
+	Short     string    `json:"short"`
+	SNR       float64   `json:"snr"`
+	Battery   int32     `json:"battery"`
+	Lat       float64   `json:"lat,omitempty"`
+	Lon       float64   `json:"lon,omitempty"`
+	LastHeard time.Time `json:"last_heard,omitzero"`
+	Alive     bool      `json:"alive"`
+}
+
 // BridgeState is the connection state of the base-station radio
 // (the RAK4631 bridge behind USB-serial).
 type BridgeState struct {
@@ -100,6 +116,7 @@ type Snapshot struct {
 	M5        M5State     `json:"m5"`
 	STT       STTState    `json:"stt"`
 	Nodes     []Node      `json:"nodes"`
+	RadioNodes []RadioNode `json:"radio_nodes,omitempty"`
 	// TilesURL is the Leaflet tile template the map should use:
 	// "/tiles/{z}/{x}/{y}.png" when an on-disk OSM cache is
 	// configured, else the public CDN (requires internet).
@@ -118,6 +135,7 @@ type Bus struct {
 	bridge      BridgeState
 	bridgeFault bool // sticky: port open/init failed at startup
 	nodes       []Node
+	radioNodes  []RadioNode
 	m5          M5State
 	traffic     []TrafficEntry
 	transcripts []TranscriptEntry
@@ -171,6 +189,13 @@ func (b *Bus) SetNodes(nodes []Node) {
 	defer b.mu.Unlock()
 	b.nodes = append([]Node(nil), nodes...)
 }
+// SetRadioNodes replaces the live Meshtastic node view.
+func (b *Bus) SetRadioNodes(nodes []RadioNode) {
+	b.mu.Lock()
+	b.radioNodes = nodes
+	b.mu.Unlock()
+}
+
 
 // RecordBridgeSend records one outbound frame handed to the bridge.
 func (b *Bus) RecordBridgeSend(err error) {
@@ -244,6 +269,7 @@ func (b *Bus) Snapshot() Snapshot {
 		M5:     b.m5,
 	}
 	snap.Nodes = append([]Node(nil), b.nodes...)
+	snap.RadioNodes = append([]RadioNode(nil), b.radioNodes...)
 	snap.Traffic = append([]TrafficEntry(nil), b.traffic...)
 	snap.Transcripts = append([]TranscriptEntry(nil), b.transcripts...)
 	return snap

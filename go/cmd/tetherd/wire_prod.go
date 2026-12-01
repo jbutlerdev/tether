@@ -33,12 +33,13 @@ import (
 	"github.com/jbutlerdev/tether/go/internal/codec"
 	"github.com/jbutlerdev/tether/go/internal/conv"
 	"github.com/jbutlerdev/tether/go/internal/forge"
+	"github.com/jbutlerdev/tether/go/internal/meshtastic"
 	"github.com/jbutlerdev/tether/go/internal/radio"
 	"github.com/jbutlerdev/tether/go/internal/serial"
-	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 	"github.com/jbutlerdev/tether/go/internal/stt"
 	"github.com/jbutlerdev/tether/go/internal/tts"
 	"github.com/jbutlerdev/tether/go/internal/webui"
+	"github.com/jbutlerdev/tether/go/pkg/protocol/protocolpb"
 )
 
 // wireDependencies constructs production (or fallback-mock)
@@ -61,68 +62,99 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	// transport (POST /api/cmd -> CMD: hooks on the M5). Remains
 	// nil on the loopback fallback (endpoint reports unavailable).
 	var sendRaw func(env *protocolpb.Envelope) error
-	port, err := serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud)
-	if err != nil {
-		logger.Warn("tetherd: serial port open failed, using loopback", "err", err, "port", cfg.Serial.Port)
-		bridgeErr = fmt.Sprintf("serial %s: %v", cfg.Serial.Port, err)
-		a, _ := serial.NewLoopbackPair()
-		bridge = a
-		bridgeCleanup = func() { a.Close() }
-	} else {
-		transport := serial.NewTransport(serial.TransportConfig{
-			Port: port,
-			// Auto-reconnect: the bridge now self-reboots (wedge
-			// watchdog / WDT1), which re-enumerates its USB CDC
-			// and read-errors the transport. Reopen keeps the
-			// console alive across those reboots and re-pushes
-			// the radio preset, so no tetherd restart is needed.
-			Reopen: func() (serial.Port, error) {
-				return serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud)
-			},
-
-			LogHandler: func(line string) {
-				logger.Info("bridge", "log", line)
-			},
+	// Meshtastic mode (docs/MESHTASTIC-PTP.md): the bridge is a
+	// STOCK Meshtastic node and tetherd speaks its native protobuf
+	// serial API. The legacy frame-protocol transport is skipped
+	// entirely — it would fight the Meshtastic console for the port.
+	if cfg.Meshtastic.Enabled {
+		mb, merr := meshtastic.NewBridge(meshtastic.BridgeCfg{
+			Port: cfg.Meshtastic.Port,
+			Baud: cfg.Meshtastic.Baud,
 		})
-		go func(tr *serial.Transport) {
-			// TEMP DEBUG (bridge-ACK hunt)
-			for range time.Tick(6 * time.Second) {
-				raw := tr.RawLog()
-				if len(raw) > 900 {
-					raw = raw[len(raw)-900:]
-				}
-				logger.Info("bridge-raw", "dump", string(raw))
-			}
-		}(transport)
-		sendRaw = func(env *protocolpb.Envelope) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			return transport.Send(ctx, env)
+		if merr == nil {
+			merr = mb.Init(context.Background(), defaultPresetFor(cfg))
 		}
-		if err := transport.Init(context.Background(), defaultPresetFor(cfg)); err != nil {
-			logger.Warn("tetherd: serial transport init failed, using loopback", "err", err)
-			bridgeErr = fmt.Sprintf("serial %s: transport init: %v", cfg.Serial.Port, err)
-			port.Close()
+		if merr != nil {
+			logger.Warn("tetherd: meshtastic bridge failed, using loopback", "err", merr)
+			bridgeErr = fmt.Sprintf("meshtastic %s: %v", cfg.Meshtastic.Port, merr)
 			a, _ := serial.NewLoopbackPair()
 			bridge = a
 			bridgeCleanup = func() { a.Close() }
 		} else {
-			bridge = transport
-			bridgeCleanup = func() { transport.Close() }
-			// NOTE: bus.SetBridgeConnected(true) is called from
-			// Daemon.Run (the bus is created after wiring).
-			// Console-liveness heartbeat: kPing every 5 s. Pong
-			// silence >15 s logs a wedge warning here; the firmware
-			// self-reboots at 30 s of frame silence (the reboot is
-			// the recovery — tetherd keeps the port and resumes on
-			// the fresh enumeration).
-			transport.StartHeartbeat()
-			if cfg.Serial.Verbose {
-				if err := transport.SetVerbose(true); err != nil {
-					logger.Warn("tetherd: kVerbose send failed", "err", err)
+			logger.Info("tetherd: meshtastic bridge online", "port", cfg.Meshtastic.Port)
+			bridge = mb
+			sendRaw = func(env *protocolpb.Envelope) error {
+				c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				return mb.Send(c, env)
+			}
+			DaemonMeshtastic = mb
+			bridgeCleanup = func() { mb.Close() }
+		}
+	} else if port, err := serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud); true {
+		if err != nil {
+			logger.Warn("tetherd: serial port open failed, using loopback", "err", err, "port", cfg.Serial.Port)
+			bridgeErr = fmt.Sprintf("serial %s: %v", cfg.Serial.Port, err)
+			a, _ := serial.NewLoopbackPair()
+			bridge = a
+			bridgeCleanup = func() { a.Close() }
+		} else {
+			transport := serial.NewTransport(serial.TransportConfig{
+				Port: port,
+				// Auto-reconnect: the bridge now self-reboots (wedge
+				// watchdog / WDT1), which re-enumerates its USB CDC
+				// and read-errors the transport. Reopen keeps the
+				// console alive across those reboots and re-pushes
+				// the radio preset, so no tetherd restart is needed.
+				Reopen: func() (serial.Port, error) {
+					return serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud)
+				},
+
+				LogHandler: func(line string) {
+					logger.Info("bridge", "log", line)
+				},
+			})
+			go func(tr *serial.Transport) {
+				// TEMP DEBUG (bridge-ACK hunt)
+				for range time.Tick(6 * time.Second) {
+					raw := tr.RawLog()
+					if len(raw) > 900 {
+						raw = raw[len(raw)-900:]
+					}
+					logger.Info("bridge-raw", "dump", string(raw))
+				}
+			}(transport)
+			sendRaw = func(env *protocolpb.Envelope) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				return transport.Send(ctx, env)
+			}
+			if err := transport.Init(context.Background(), defaultPresetFor(cfg)); err != nil {
+				logger.Warn("tetherd: serial transport init failed, using loopback", "err", err)
+				bridgeErr = fmt.Sprintf("serial %s: transport init: %v", cfg.Serial.Port, err)
+				port.Close()
+				a, _ := serial.NewLoopbackPair()
+				bridge = a
+				bridgeCleanup = func() { a.Close() }
+			} else {
+				bridge = transport
+				bridgeCleanup = func() { transport.Close() }
+				// NOTE: bus.SetBridgeConnected(true) is called from
+				// Daemon.Run (the bus is created after wiring).
+				// Console-liveness heartbeat: kPing every 5 s. Pong
+				// silence >15 s logs a wedge warning here; the firmware
+				// self-reboots at 30 s of frame silence (the reboot is
+				// the recovery — tetherd keeps the port and resumes on
+				// the fresh enumeration).
+				transport.StartHeartbeat()
+				if cfg.Serial.Verbose {
+					if err := transport.SetVerbose(true); err != nil {
+						logger.Warn("tetherd: kVerbose send failed", "err", err)
+					}
 				}
 			}
 		}
+
 	}
 
 	// Codec (real Opus if built with -tags opus, else mock).
@@ -198,6 +230,7 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	}
 
 	dc := DaemonConfig{
+		Meshtastic: cfg.Meshtastic,
 		Bridge:     bridge,
 		Store:      store,
 		Forge:      forgeClient,

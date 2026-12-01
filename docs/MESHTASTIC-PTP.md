@@ -1,0 +1,146 @@
+# Meshtastic PTP — the firmware pivot (decision record)
+
+Date: 2026-12-01 · Status: **adopted** · Supersedes: the bespoke
+bridge radio stack in `firmware/bridge-mesh/` (kept for reference,
+frozen).
+
+## TL;DR
+
+The two radios talk through **stock Meshtastic firmware**; `tetherd`
+speaks the native Meshtastic serial protobuf API **in Go**. The
+handheld's PTT/voice stack becomes a **module in a Meshtastic fork**
+(next milestone), not a from-scratch RadioLib application. This is a
+**point-to-point link**, not a mesh deployment — we use Meshtastic
+for its battle-tested PHY/MAC and node model, and we are free to run
+custom (much higher bandwidth) air parameters via `RadioConfig.lora`
+custom mode.
+
+## Why (the evidence)
+
+The same RAK4631 board, same antenna, same RadioLib 7.6.0
+(byte-identical vendored copy):
+
+| firmware | RX on tether air params |
+|---|---|
+| our `bridge-mesh` (hand-rolled RadioLib lifecycle) | **0 packets in days**; `GetIrqStatus` dead-zero in every configuration tried |
+| **stock Meshtastic `rak4631`** | decodes the LilyGo's retransmits within seconds (`[RadioIf] Ignore received packet without sender` = PHY fine, protocol mismatch) |
+
+Days of debugging produced ~10 distinct root causes on our side
+(softdevice-owned WDT0, SPI end/begin pairing, `getSNR()`-mid-RX BUSY
+deadlocks, our own recovery code latching the carrier's 3V3 rail off,
+phantom-heal dead code, DFU no-jump, …). Meshtastic carries thousands
+of node-hours of exactly this hardening. Continuing to hand-roll the
+radio lifecycle has no upside: **the radio was never the interesting
+part of tether — voice→LoRa→STT→console is.**
+
+## Decisions
+
+1. **Stock firmware first, fork later.** The prototype runs entirely
+   on official Meshtastic builds (`rak4631` now; `tlora_t3s3_v1` for
+   the LilyGo when the voice module lands). No firmware patching is
+   required to get the console, node DB, map, and text traffic
+   working. The fork exists only to add the tether voice module
+   (BOOT=PTT → PDM → Opus → chunked reliable packets).
+2. **Go + protobuf, no Python.** `go/internal/meshtastic/` implements
+   the 0x94C3 StreamString framing + CRC-16/CCITT-FALSE and the
+   ToRadio/FromRadio client directly. Bindings are generated from the
+   *firmware's own* protobufs submodule (`scripts/gen-mtproto.sh`) so
+   tetherd and the node can't drift on message shape. No
+   meshtastic-python anywhere in the runtime path.
+3. **PTP, not mesh.** One handheld ⇄ one bridge. Consequences:
+   - No routing/hops/flooding assumptions; we can shrink
+     `hop_limit` and skip flood-redundancy later.
+   - A dedicated private channel (own PSK, custom **portnum 260** =
+     `TetherPortnum`) carries tether envelopes (`protocolpb.Envelope`
+     protobuf as the raw payload) so stock nodes ignore them.
+   - Stock `TEXT_MESSAGE_APP` traffic from the handheld shows up in
+     the console transcript with zero firmware work.
+4. **Custom PHY is on the table.** Meshtastic's public presets top
+   out at SF12/BW500 (`LONG_FAST` = SF11/BW250 — what we air-proved).
+   `RadioConfig.lora` accepts `modem_preset = CUSTOM` with explicit
+   `spread_factor` (5–12) / `bandwidth` (7.8–500 kHz) /
+   `coding_rate` (4–8). For a co-located PTP link the sensible
+   starting points, in order of ambition:
+   - `SF7/250/4:5` ≈ 2× the airtime throughput of LONG_FAST,
+   - `SF5/500/4:5` — SX1261 ceiling territory; a 3-second Opus take
+     drops from ~25 min to well under a minute,
+   - `SF7/500/4:5` as the robustness fallback.
+   These are **not** mesh-polite (Meshtastic's firmware enforces
+   duty-cycle/fairness around them); acceptable for PTP on our own
+   channel. Set them via `AdminMessage.set_config` from tetherd or a
+   one-off `meshtastic` CLI session, both nodes to the same values.
+   Until then both sides stay on `LONG_FAST`.
+
+## Architecture (prototype)
+
+```
+LilyGo T3-S3 MVS          RAK4631 (stock Meshtastic)        this machine
+┌───────────────┐  SF11/250/2B  ┌────────────────────┐  USB 115200  ┌──────────────┐
+│ (today: tether │   LONG_FAST  │ ToRadio/FromRadio  │ 0x94C3+pb   │ tetherd       │
+│  firmware, PTT │ ───────────► │ protobuf console on │ ──────────► │  internal/     │
+│  + Opus)       │              │ UART                │             │  meshtastic   │
+│ (next: mesht.  │              │ node DB, TEXT_APP,  │             │  → console    │
+│  fork + voice  │              │ portnum 260         │             │  → STT/TTS    │
+│  module)       │              └────────────────────┘             │  → transcript │
+└───────────────┘                                                   └──────────────┘
+```
+
+- `meshtastic.Client`: framing (`0x94 0xC3 len16be <protobuf>` — the
+  firmware state machine has no checksum and no length complement),
+  handshake (`want_config_id`), node DB, reconnect loop (USB
+  re-enumeration safe).
+- `meshtastic.Bridge`: `radio.Radio` adapter — the daemon's envelope
+  pipeline is unchanged; envelopes ride portnum 260.
+- Config:
+
+  ```toml
+  [meshtastic]
+  enabled = true
+  port    = "/dev/ttyACM0"
+  baud    = 115200
+  m5_name = "MVS"      # node whose sightings light the console M5 pill
+  ```
+
+  When enabled, the legacy frame-protocol serial transport is
+  **skipped entirely** (it would fight the Meshtastic console for the
+  port).
+- Console additions: `/api/state` gains `radio_nodes[]` (name, SNR,
+  battery, position, last-heard, alive) from the live node DB; the
+  M5 pill lights when a node matching `m5_name` was heard within
+  10 min; native `TEXT_MESSAGE_APP` packets appear in the transcript.
+
+## What is frozen / kept / next
+
+- **Frozen** (`firmware/bridge-mesh/`): the frame-protocol bridge,
+  self-heal ladder, kPing/wedge watchdog. Not built by CI anymore in
+  spirit; kept for archaeology — the traps are documented in
+  `docs/HARDWARE-DEBUG.md` and remain valid RF/SX126x knowledge.
+- **Kept**: all of `go/` (daemon, console, map, STT/TTS, forge), the
+  LilyGo mic/Opus stack (it becomes the fork's voice module core).
+- **Next milestones**
+  1. Bridge on stock `rak4631`; console shows node DB (this commit).
+  2. LilyGo on stock `tlora_t3s3_v1` — appears as a node; PTT-as-text
+     via its user button (stock canned-message) proves the console
+     loop end to end.
+  3. Meshtastic fork + `tether-voice` module: BOOT-held PTT → PDM →
+     Opus → chunked `TetherPortnum` packets (reuses
+     `firmware/m5/components/opus_enc` + the MVS PDM driver).
+  4. Custom PHY (SF7/250 → SF5/500) via `RadioConfig.lora` on both
+     nodes; re-measure take times.
+  5. BLE OTA: standard Meshtastic nRF52840 BLE DFU (already the
+     platform's supported path; `docs/OTA-BLE.md` script applies).
+
+## Ops notes
+
+- The Meshtastic USB console is **exclusive**: nothing else may hold
+  `/dev/ttyACM0` while `[meshtastic].enabled` (no `cat`, no CLI
+  monitor + tetherd at once).
+- A factory-fresh node sits in the "want_config" no-display state
+  until a client completes onboarding; tetherd's
+  `want_config_id` does this automatically.
+- Region: both nodes must be `US` (TX enable) on channel 0 with the
+  same preset; the tether profile historically used
+  SF11/BW250/CR4:5/sync 0x2B @ ~902–907 MHz = `LONG_FAST` US.
+- `num_packets_rx_bad` climbing on the node is the *expected* sign
+  the old tether-firmware handheld is still shouting at it (frames
+  decode at PHY, fail Meshtastic framing).
