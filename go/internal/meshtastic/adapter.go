@@ -33,6 +33,10 @@ const TetherPortnum = mtproto.PortNum(260)
 type BridgeCfg struct {
 	Port string
 	Baud int
+	// InitGrace bounds the wait for config_complete after my_info
+	// arrived before attaching anyway (stale-session tolerance).
+	// Zero = 20s default. Tests shrink it.
+	InitGrace time.Duration
 	// Now overrides the clock (tests).
 	Now func() time.Time
 	// OnText is called for every TEXT_MESSAGE_APP packet received
@@ -127,7 +131,11 @@ func (b *Bridge) Init(ctx context.Context, _ radio.Preset) error {
 	if b.cfg.PingMinutes > 0 {
 		go b.heartbeatLoop(time.Duration(b.cfg.PingMinutes) * time.Minute)
 	}
-	deadline := time.Now().Add(20 * time.Second)
+	grace := b.cfg.InitGrace
+	if grace == 0 {
+		grace = 20 * time.Second
+	}
+	deadline := time.Now().Add(grace)
 	for {
 		num, ok, _ := b.client.MyNode()
 		if num != 0 && ok {

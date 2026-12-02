@@ -319,3 +319,32 @@ func TestPresencePacket(t *testing.T) {
 		t.Fatalf("time-only presence: %+v", &p)
 	}
 }
+
+// TestBridgeInitStaleSessionTolerance reproduces the ESP32-S3
+// USB-Serial-JTAG trap: a killed client leaves the node's PhoneAPI
+// "connected" for ~15 min, during which the node streams my_info but
+// never config_complete. The session is fully usable, so Init must
+// attach after the grace period instead of failing.
+func TestBridgeInitStaleSessionTolerance(t *testing.T) {
+	fn := newFake()
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_MyInfo{MyInfo: &mtproto.MyNodeInfo{MyNodeNum: 0xAC}}})
+	// deliberately no ConfigCompleteId
+	b := &Bridge{
+		cfg:    BridgeCfg{Port: "x", InitGrace: 200 * time.Millisecond, Now: time.Now},
+		pkts:   make(chan Packet, 8),
+		client: New(Config{OpenPort: func() (Port, error) { return fn, nil }}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	if err := b.Init(ctx, mtradio.Preset{}); err != nil {
+		t.Fatalf("Init should tolerate missing config_complete: %v", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("Init waited too long: %v", d)
+	}
+	if num, _, _ := b.Client().MyNode(); num != 0xAC {
+		t.Fatalf("my_info not registered: %x", num)
+	}
+	_ = b.Close()
+}
