@@ -71,6 +71,12 @@ type MeshtasticConfig struct {
 	// node; when seen recently it lights the console's M5 pill.
 	// Case-insensitive substring match.
 	M5Name string `toml:"m5_name"`
+	// Base-station presence: fixed lat/lon (degrees) for the bridge's
+	// periodic POSITION_APP broadcast, and its period. PingMinutes 0
+	// disables; -1-style negative also disables via the adapter guard.
+	Lat         float64 `toml:"lat"`
+	Lon         float64 `toml:"lon"`
+	PingMinutes int     `toml:"ping_minutes"`
 }
 
 // SerialConfig is the USB-serial port to the RAK4631 bridge.
@@ -165,7 +171,7 @@ func LoadConfig(path string) (*Config, error) {
 // defaultConfig returns a Config with sane defaults.
 func defaultConfig() *Config {
 	return &Config{
-		Meshtastic: MeshtasticConfig{Baud: 115200, M5Name: "MVS"},
+		Meshtastic: MeshtasticConfig{Baud: 115200, M5Name: "MVS", PingMinutes: 15},
 		Serial: SerialConfig{
 			Port: "/dev/ttyACM0",
 			Baud: 921600,

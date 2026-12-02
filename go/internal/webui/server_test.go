@@ -275,3 +275,26 @@ func TestServer_OfflineTilesAndVendor(t *testing.T) {
 		t.Errorf("tiles_url: %q", snap.TilesURL)
 	}
 }
+
+func TestRollcallEndpoint(t *testing.T) {
+	called := 0
+	srv, err := NewServer(Config{Addr: "127.0.0.1:0", SendRollcall: func() error { called++; return nil }}, NewBus(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest("POST", "/api/rollcall", nil))
+	if rr.Code != 200 || called != 1 {
+		t.Fatalf("rollcall: code=%d called=%d", rr.Code, called)
+	}
+	srv2, err := NewServer(Config{Addr: "127.0.0.1:0"}, NewBus(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr = httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(rr, httptest.NewRequest("POST", "/api/rollcall", nil))
+	if rr.Code != 501 {
+		t.Fatalf("disabled rollcall: want 501 got %d", rr.Code)
+	}
+}

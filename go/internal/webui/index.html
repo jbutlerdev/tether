@@ -100,7 +100,9 @@
     <div class="kv" id="m5-kv"></div>
   </div>
   <div class="card">
-    <h2>Meshtastic nodes</h2>
+    <h2>Meshtastic nodes
+      <button id="rollcall-btn" style="font-size:11px;padding:2px 8px;margin-left:8px"
+        onclick="rollcall()">rollcall</button></h2>
     <span class="pill err" id="mesh-pill">…</span>
     <div class="kv" id="mesh-kv"></div>
   </div>
@@ -152,6 +154,21 @@ function kv(el, rows) {
   el.innerHTML = rows.map(([k, v]) =>
     `<span class="k">${k}</span><span class="v">${v ?? '—'}</span>`).join('');
 }
+// Fleet check-in: NODEINFO_APP + want_response broadcast makes every
+// node that hears it answer with its nodeinfo right now (firmware
+// dedupes per requester on 12h, so repeat presses at minimum refresh
+// each peer's "heard from you").
+async function rollcall() {
+  const b = $('rollcall-btn');
+  if (!b || b.dataset.busy) return;
+  b.dataset.busy = '1'; const old = b.textContent; b.textContent = '…';
+  try {
+    const r = await fetch('/api/rollcall', {method:'POST'});
+    b.textContent = r.ok ? 'sent ✓' : 'failed';
+  } catch (e) { b.textContent = 'failed'; }
+  setTimeout(() => { b.textContent = old; delete b.dataset.busy; }, 2500);
+}
+
 function ago(iso) {
   if (!iso) return '—';
   const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);

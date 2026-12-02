@@ -38,6 +38,16 @@ type BridgeCfg struct {
 	// OnText is called for every TEXT_MESSAGE_APP packet received
 	// (may be nil).
 	OnText func(from uint32, fromName, text string)
+	// Heartbeat: broadcast a POSITION_APP from the bridge every
+	// PingMinutes so idle-powered nodes stay "recently heard" in
+	// every peer's nodedb (this firmware line has no network ping;
+	// a headless base station is otherwise silent for hours and
+	// looks dead in other nodes' rosters). Lat/Lon (degrees) place
+	// the base station on the console map; both zero => time-only
+	// presence packet (never pollutes peers' map with a fake spot).
+	// PingMinutes <= 0 disables the heartbeat.
+	Lat, Lon    float64
+	PingMinutes int
 }
 
 // Bridge implements radio.Radio over one attached Meshtastic node.
@@ -114,6 +124,9 @@ func (b *Bridge) Init(ctx context.Context, _ radio.Preset) error {
 			}
 		})
 	}()
+	if b.cfg.PingMinutes > 0 {
+		go b.heartbeatLoop(time.Duration(b.cfg.PingMinutes) * time.Minute)
+	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		if num, ok, _ := b.client.MyNode(); num != 0 && ok {
@@ -246,4 +259,51 @@ func wakeConsole(p Port) {
 	time.Sleep(60 * time.Millisecond)
 	_ = ds.SetDTR(true)
 	time.Sleep(20 * time.Millisecond)
+}
+
+// heartbeatLoop broadcasts the bridge presence packet every every.
+// Errors are swallowed: a blip on the console just skips a beat; the
+// transport reconnect and the next tick carry presence again.
+func (b *Bridge) heartbeatLoop(every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	tick := 0
+	for range t.C {
+		tick++
+		// Alternate: presence position one beat, fleet rollcall the
+		// next — the console stays fresh both ways (our position in
+		// their rosters, their nodeinfos in ours).
+		if tick%2 == 0 {
+			b.Rollcall()
+			continue
+		}
+		blob, err := b.presencePacket()
+		if err != nil {
+			continue
+		}
+		_ = b.client.SendRaw(0xFFFFFFFF, mtproto.PortNum_POSITION_APP, blob)
+	}
+}
+
+// Rollcall fires the "everybody check in" broadcast (see
+// Client.SendNodeinfoRequest). Errors are returned for the console
+// button; the heartbeat loop ignores them.
+func (b *Bridge) Rollcall() error {
+	return b.client.SendNodeinfoRequest()
+}
+
+// presencePacket marshals the bridge's POSITION_APP payload: a time
+// stamp always, plus the fixed station position when configured.
+func (b *Bridge) presencePacket() ([]byte, error) {
+	now := time.Now
+	if b.cfg.Now != nil {
+		now = b.cfg.Now
+	}
+	pos := &mtproto.Position{Time: uint32(now().Unix())}
+	if b.cfg.Lat != 0 || b.cfg.Lon != 0 {
+		pos.LatitudeI = proto.Int32(int32(b.cfg.Lat * 1e7))
+		pos.LongitudeI = proto.Int32(int32(b.cfg.Lon * 1e7))
+		pos.LocationSource = mtproto.Position_LOC_MANUAL
+	}
+	return proto.Marshal(pos)
 }

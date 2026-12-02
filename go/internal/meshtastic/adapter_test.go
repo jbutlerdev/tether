@@ -282,3 +282,40 @@ func TestSendPacketIDsAreRandomized(t *testing.T) {
 		t.Fatalf("packet ids repeat: %x", ids[0])
 	}
 }
+
+func TestPresencePacket(t *testing.T) {
+	mk := func(lat, lon float64) *Bridge {
+		b, err := NewBridge(BridgeCfg{Port: "/dev/null", Now: func() time.Time { return time.Unix(1796167228, 0) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.cfg.Lat, b.cfg.Lon = lat, lon
+		return b
+	}
+	// Fixed station: full position, LOC_MANUAL so peers trust it.
+	blob, err := mk(42.0546, -71.1010).presencePacket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p mtproto.Position
+	if err := proto.Unmarshal(blob, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.GetLatitudeI() != 420546000 || p.GetLongitudeI() != -711010000 || p.GetTime() != 1796167228 {
+		t.Fatalf("fixed presence: %+v", &p)
+	}
+	if p.GetLocationSource() != mtproto.Position_LOC_MANUAL {
+		t.Fatalf("location source: %v", p.GetLocationSource())
+	}
+	// Unconfigured: time-only presence, zero coords (never fake a spot).
+	blob, err = mk(0, 0).presencePacket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Unmarshal(blob, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.GetLatitudeI() != 0 || p.GetLongitudeI() != 0 || p.GetTime() == 0 {
+		t.Fatalf("time-only presence: %+v", &p)
+	}
+}

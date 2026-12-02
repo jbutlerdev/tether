@@ -71,6 +71,9 @@ type Config struct {
 	// press + auto-release) — a reliable remote trigger that does
 	// not depend on the physically slow USB-CDC console input.
 	SendCommand func(text string) error
+	// SendRollcall, when set, enables POST /api/rollcall (Meshtastic
+	// fleet check-in: NODEINFO_APP + want_response broadcast).
+	SendRollcall func() error
 
 	// TilesDir is an on-disk OSM tile cache (z/x/y.png layout) served
 	// at /tiles/ for fully-offline map rendering. The tiles are
@@ -153,6 +156,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", s.handleState)
 	mux.HandleFunc("POST /api/cmd", s.handleCmd)
+	mux.HandleFunc("POST /api/rollcall", s.handleRollcall)
 	mux.HandleFunc("GET /vendor/", s.handleVendor)
 	if s.cfg.TilesDir != "" {
 		mux.HandleFunc("GET /tiles/", s.handleTile)
@@ -272,6 +276,23 @@ func (s *Server) sttState(ctx context.Context) STTState {
 	}
 	s.sttCache = st
 	return st
+}
+
+// handleRollcall triggers the Meshtastic "everybody check in now"
+// broadcast (NODEINFO_APP + want_response). Config.SendRollcall is
+// wired by tetherd to the attached node; unset (legacy/serial modes)
+// answers 501 exactly like handleCmd does without SendCommand.
+func (s *Server) handleRollcall(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.SendRollcall == nil {
+		http.Error(w, "rollcall disabled", http.StatusNotImplemented)
+		return
+	}
+	if err := s.cfg.SendRollcall(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"ok":true}`))
 }
 
 // handleCmd dispatches a raw CMD: downlink (see Config.SendCommand).

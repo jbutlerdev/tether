@@ -30,6 +30,7 @@ func main() {
 	fixed := flag.Bool("fixed", true, "with -lat/-lon: pin the position; -fixed=false un-pins so GNSS wins when available")
 	reboot := flag.Int("reboot", 0, "reboot the node after N seconds (0 = no)")
 	ping := flag.Bool("ping", false, "request an immediate nodeinfo rebroadcast (public-key refresh)")
+	show := flag.Bool("show", false, "dump the node's own config (region/PHY/position) and its neighbour table")
 	name := flag.String("name", "", "set node long name")
 	region := flag.String("region", "", "LoRa region (US)")
 	preset := flag.String("preset", "", "modem preset: long_fast | custom")
@@ -55,6 +56,34 @@ func main() {
 	}
 	mynum, _, _ := b.Client().MyNode()
 	fmt.Printf("attached node: !%08x\n", mynum)
+
+	if *show {
+		// The want_config handshake streamed config records into the
+		// client before config_complete; give stragglers a beat.
+		time.Sleep(2 * time.Second)
+		if l := b.Client().NodeLoRa(); l != nil {
+			fmt.Printf("lora: region=%v sf=%d bw=%d cr=%d hop=%d preset=%v usePreset=%t txEnabled=%t\n",
+				l.GetRegion(), l.GetSpreadFactor(), l.GetBandwidth(),
+				l.GetCodingRate(), l.GetHopLimit(), l.GetModemPreset(),
+				l.GetUsePreset(), l.GetTxEnabled())
+		} else {
+			fmt.Println("lora: config section not captured")
+		}
+		if p := b.Client().NodePos(); p != nil {
+			fmt.Printf("position cfg: fixed=%t gpsEnabled=%t broadcastSecs=%d\n",
+				p.FixedPosition, p.GpsEnabled, p.PositionBroadcastSecs)
+		}
+		if rec, ok := b.Client().NodeByNum(mynum); ok {
+			fmt.Printf("own position: %.5f,%.5f\n", rec.Lat, rec.Lon)
+		}
+		fmt.Println("neighbour table (what this node can hear):")
+		for _, n := range b.Client().Nodes() {
+			fmt.Printf("  !%08x %-20q heard=%s snr=%.1f pos=%.5f,%.5f\n",
+				n.Num, n.LongName, n.LastHeard.Format("15:04:05"),
+				n.SNR, n.Lat, n.Lon)
+		}
+		os.Exit(0)
+	}
 
 	sent := 0
 	if *name != "" {

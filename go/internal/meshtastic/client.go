@@ -95,6 +95,13 @@ type Client struct {
 	// the nodedb dump, so this is the only liveness signal.
 	lastSeen  map[uint32]time.Time
 	myNodeNum uint32
+	// nodeCfg is the node's own Config stream (region, PHY, position)
+	// captured during the want_config handshake; nil until seen.
+	// The firmware streams one section per FromRadio record, so we
+	// merge per-section instead of keeping only the last one.
+	nodeCfg *mtproto.Config
+	cfgLora *mtproto.Config_LoRaConfig
+	cfgPos  *mtproto.Config_PositionConfig
 	configOK  bool
 	lastRx    time.Time
 
@@ -150,6 +157,13 @@ func (c *Client) session(ctx context.Context) error {
 	}
 
 	dec := newFrameDecoder(p)
+	// Validate every candidate frame as a FromRadio before accepting it:
+	// log-noisy nodes (ThinkNode USB-UART) emit bytes that mimic frame
+	// headers, and a trusted false header silently eats real frames.
+	dec.validate = func(b []byte) bool {
+		var fr mtproto.FromRadio
+		return proto.Unmarshal(b, &fr) == nil
+	}
 	type res struct {
 		b   []byte
 		err error
@@ -217,6 +231,16 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 	switch k := fr.PayloadVariant.(type) {
 	case *mtproto.FromRadio_MyInfo:
 		c.myNodeNum = k.MyInfo.GetMyNodeNum()
+	case *mtproto.FromRadio_Config:
+		if c.nodeCfg == nil {
+			c.nodeCfg = &mtproto.Config{}
+		}
+		switch k2 := k.Config.GetPayloadVariant().(type) {
+		case *mtproto.Config_Lora:
+			c.cfgLora = k2.Lora
+		case *mtproto.Config_Position:
+			c.cfgPos = k2.Position
+		}
 	case *mtproto.FromRadio_NodeInfo:
 		c.upsertNodeInfo(k.NodeInfo)
 	case *mtproto.FromRadio_ConfigCompleteId:
@@ -482,8 +506,84 @@ func (c *Client) Connected() bool {
 	return c.port != nil && c.configOK
 }
 
+// NodeConfig returns the node's own config (region, PHY, position)
+// captured during the want_config handshake; nil until it arrives.
+func (c *Client) NodeConfig() *mtproto.Config {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nodeCfg == nil && (c.cfgLora != nil || c.cfgPos != nil) {
+		c.nodeCfg = &mtproto.Config{}
+	}
+	if c.nodeCfg != nil {
+		if c.cfgLora != nil {
+			c.nodeCfg.PayloadVariant = &mtproto.Config_Lora{Lora: c.cfgLora}
+		} else if c.cfgPos != nil {
+			c.nodeCfg.PayloadVariant = &mtproto.Config_Position{Position: c.cfgPos}
+		}
+	}
+	return c.nodeCfg
+}
+
+// NodeLoRa / NodePos return the merged per-section config directly.
+func (c *Client) NodeLoRa() *mtproto.Config_LoRaConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfgLora
+}
+
+func (c *Client) NodePos() *mtproto.Config_PositionConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfgPos
+}
+
 func (c *Client) MyNode() (num uint32, configOK bool, lastRx time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.myNodeNum, c.configOK, c.lastRx
+}
+
+// SendNodeinfoRequest broadcasts a NODEINFO_APP packet with
+// want_response set — the firmware's "everybody check in" signal.
+// Every node that hears it unicasts its own nodeinfo back to us
+// (NodeInfoModule::handleReceivedProtobuf replies path), which lights
+// up our console liveness immediately instead of waiting for the next
+// 15-min telemetry cycle. Peers dedupe replies per requester on a
+// 12-hour window, so repeat requests within that window still only
+// refresh their "heard from you" (they hear the request itself) but
+// may not re-answer.
+//
+// The payload is our own User record: the receiver's is_licensed
+// mismatch guard drops requests otherwise, and the coerced id keeps
+// the reply path pointed at us.
+func (c *Client) SendNodeinfoRequest() error {
+	c.mu.Lock()
+	p := c.port
+	c.mu.Unlock()
+	if p == nil {
+		return errors.New("meshtastic: not connected")
+	}
+	myNum, _, _ := c.MyNode()
+	name := c.NameFor(myNum)
+	if name == "" {
+		name = "Tether Bridge"
+	}
+	user := &mtproto.User{
+		Id:       fmt.Sprintf("!%08x", myNum),
+		LongName: name,
+	}
+	blob, err := proto.Marshal(user)
+	if err != nil {
+		return err
+	}
+	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
+		Id:       c.nextPacketID(),
+		To:       0xFFFFFFFF,
+		Priority: mtproto.MeshPacket_BACKGROUND,
+		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+			Portnum:      mtproto.PortNum_NODEINFO_APP,
+			Payload:      blob,
+			WantResponse: true,
+		}},
+	}}})
 }

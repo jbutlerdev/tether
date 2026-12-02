@@ -49,7 +49,7 @@ func main() {
 		fmt.Printf("node !%08x %-20s snr=%v last_heard=%v\n",
 			n.Num, n.LongName, n.SNR, n.LastHeard.Format(time.RFC3339))
 	}
-	var dest uint32
+	var dest uint32 = 0xffffffff // broadcast
 	if *to != "bcast" {
 		v, err := strconv.ParseUint(strings.TrimPrefix(*to, "!"), 16, 32)
 		if err != nil {

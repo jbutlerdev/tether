@@ -46,9 +46,20 @@ func encodeFrame(payload []byte) ([]byte, error) {
 
 // frameDecoder extracts 0x94C3 frames from a byte stream,
 // resynchronizing on garbage (boot logs, stray bytes, partial frames).
+//
+// Nodes that mirror their debug console onto the same UART (e.g. the
+// ThinkNode M5 over its USB-UART bridge) interleave ANSI log text with
+// the protobuf stream. Log bytes can accidentally spell 0x94 0xC3 with
+// a plausible length, and trusting that false header swallows one or
+// more REAL frames that follow it — the observed symptom is a config
+// handshake that never completes on exactly those nodes. When a
+// validate hook is set, a payload that fails it is discarded and the
+// scan restarts two bytes in (past the bogus header) instead of
+// consuming the whole declared length.
 type frameDecoder struct {
-	r   io.Reader
-	buf []byte
+	r        io.Reader
+	buf      []byte
+	validate func([]byte) bool
 }
 
 func newFrameDecoder(r io.Reader) *frameDecoder {
@@ -93,6 +104,13 @@ func (d *frameDecoder) next() ([]byte, error) {
 			d.buf = append(d.buf, tmp[:rd]...)
 		}
 		payload := append([]byte{}, d.buf[4:4+int(n)]...)
+		if d.validate != nil && !d.validate(payload) {
+			// False header from log garbage: advance a single byte and
+			// rescan — a real frame's header may hide inside the
+			// region this bogus one claimed.
+			d.buf = d.buf[1:]
+			continue
+		}
 		d.buf = d.buf[4+int(n):]
 		return payload, nil
 	}

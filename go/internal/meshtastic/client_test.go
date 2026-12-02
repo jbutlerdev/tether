@@ -300,3 +300,65 @@ func TestClientPositionAppUpdatesMap(t *testing.T) {
 	}
 	t.Fatal("POSITION_APP never updated the nodedb view")
 }
+
+func TestSendNodeinfoRequest(t *testing.T) {
+	fn := newFake()
+	c := New(Config{OpenPort: func() (Port, error) { return fn, nil }, Now: func() time.Time { return time.Unix(1500, 0) }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Start(ctx, nil)
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_MyInfo{MyInfo: &mtproto.MyNodeInfo{MyNodeNum: 0x11}}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_ConfigCompleteId{ConfigCompleteId: 1}})
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, ok, _ := c.MyNode(); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no handshake")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := c.SendNodeinfoRequest(); err != nil {
+		t.Fatal(err)
+	}
+	var tr *mtproto.ToRadio
+	deadline = time.Now().Add(2 * time.Second)
+	for tr == nil && time.Now().Before(deadline) {
+		select {
+		case frame := <-fn.w:
+			payload, err := DecodeOne(bytes.NewReader(frame))
+			if err != nil {
+				continue
+			}
+			var cand mtproto.ToRadio
+			if err := proto.Unmarshal(payload, &cand); err != nil {
+				continue
+			}
+			if pk := cand.GetPacket(); pk != nil && pk.GetDecoded().GetPortnum() == mtproto.PortNum_NODEINFO_APP {
+				tr = &cand
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if tr == nil {
+		t.Fatal("no NODEINFO_APP ToRadio observed")
+	}
+	pk := tr.GetPacket()
+	if pk.GetTo() != 0xFFFFFFFF {
+		t.Fatalf("not broadcast: %08x", pk.GetTo())
+	}
+	if !pk.GetDecoded().GetWantResponse() {
+		t.Fatal("want_response must be set — it is the check-in trigger")
+	}
+	if pk.GetId() == 0 {
+		t.Fatal("rollcall packet id must be randomized")
+	}
+	var u mtproto.User
+	if err := proto.Unmarshal(pk.GetDecoded().GetPayload(), &u); err != nil {
+		t.Fatal(err)
+	}
+	if u.GetId() != "!00000011" {
+		t.Fatalf("requester id: %q", u.GetId())
+	}
+}

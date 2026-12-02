@@ -68,8 +68,11 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	// entirely — it would fight the Meshtastic console for the port.
 	if cfg.Meshtastic.Enabled {
 		mb, merr := meshtastic.NewBridge(meshtastic.BridgeCfg{
-			Port: cfg.Meshtastic.Port,
-			Baud: cfg.Meshtastic.Baud,
+			Port:        cfg.Meshtastic.Port,
+			Baud:        cfg.Meshtastic.Baud,
+			Lat:         cfg.Meshtastic.Lat,
+			Lon:         cfg.Meshtastic.Lon,
+			PingMinutes: cfg.Meshtastic.PingMinutes,
 		})
 		if merr == nil {
 			merr = mb.Init(context.Background(), defaultPresetFor(cfg))
@@ -181,6 +184,12 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		}
 		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth,
 			BridgeError: bridgeErr, TilesDir: cfg.Web.TilesDir,
+			SendRollcall: func() error {
+				if DaemonMeshtastic == nil {
+					return fmt.Errorf("meshtastic disabled")
+				}
+				return DaemonMeshtastic.Rollcall()
+			},
 			SendCommand: func(text string) error {
 				if sendRaw == nil {
 					return fmt.Errorf("bridge unavailable")
