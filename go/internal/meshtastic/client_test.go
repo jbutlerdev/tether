@@ -263,3 +263,40 @@ func TestClientBatteryAndName(t *testing.T) {
 		}
 	}
 }
+
+func TestClientPositionAppUpdatesMap(t *testing.T) {
+	fn := newFake()
+	c := New(Config{OpenPort: func() (Port, error) { return fn, nil }, Now: func() time.Time { return time.Unix(1500, 0) }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Start(ctx, nil)
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_MyInfo{MyInfo: &mtproto.MyNodeInfo{MyNodeNum: 0x11}}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_ConfigCompleteId{ConfigCompleteId: 1}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_NodeInfo{NodeInfo: &mtproto.NodeInfo{
+		Num: 0x42, User: &mtproto.User{LongName: "Anchor"}}}})
+	pos := &mtproto.Position{LatitudeI: proto.Int32(420546590), LongitudeI: proto.Int32(-711010820)}
+	blob, err := proto.Marshal(pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_Packet{Packet: &mtproto.MeshPacket{
+		From: 0x42, To: 0xFFFFFFFF,
+		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+			Portnum: mtproto.PortNum_POSITION_APP,
+			Payload: blob,
+		}},
+	}}})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, n := range c.Nodes() {
+			if n.Num == 0x42 && n.Lat != 0 {
+				if n.Lat < 42.0546 || n.Lat > 42.0547 || n.Lon > -71.1010 || n.Lon < -71.1011 {
+					t.Fatalf("position decode: %+v", n)
+				}
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("POSITION_APP never updated the nodedb view")
+}

@@ -226,6 +226,22 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 		if f := p.GetFrom(); f != 0 {
 			c.lastSeen[f] = c.cfg.Now()
 		}
+		if dec := p.GetDecoded(); dec != nil {
+			// Positions learned over the air are live-nodedb truth:
+			// firmware nodedb dumps lag (or, on headless nodes with a
+			// dead GPS provider, never move at all), but every
+			// POSITION_APP we relay/observe updates our map view
+			// immediately — same signal the official apps use.
+			if dec.GetPortnum() == mtproto.PortNum_POSITION_APP && p.GetFrom() != 0 {
+				var pos mtproto.Position
+				if err := proto.Unmarshal(dec.GetPayload(), &pos); err == nil && (pos.GetLatitudeI() != 0 || pos.GetLongitudeI() != 0) {
+					if rec, ok := c.nodes[p.GetFrom()]; ok {
+						rec.Lat = float64(pos.GetLatitudeI()) / 1e7
+						rec.Lon = float64(pos.GetLongitudeI()) / 1e7
+					}
+				}
+			}
+		}
 		if dec := p.GetDecoded(); dec != nil && cb != nil {
 			pk := Packet{
 				From:    p.GetFrom(),
@@ -339,7 +355,18 @@ func (c *Client) SendText(to uint32, text string) error {
 
 // SendRaw sends an arbitrary payload on a portnum to node (0 =
 // broadcast).
+// SendRaw sends payload on portnum to `to` (0 = broadcast), requesting
+// an ack (and hence firmware retransmission) for unicasts. See
+// SendRawAck when retransmission is counterproductive — e.g. periodic
+// POSITION updates on meshzerod, whose PacketHistory slot reuse can
+// recycle a pending retransmit's payload (a later push then reaches the
+// peer under an earlier packet's id with stale bytes).
 func (c *Client) SendRaw(to uint32, portnum mtproto.PortNum, payload []byte) error {
+	return c.SendRawAck(to, portnum, payload, to != 0)
+}
+
+// SendRawAck is SendRaw with explicit ack/retransmit control.
+func (c *Client) SendRawAck(to uint32, portnum mtproto.PortNum, payload []byte, wantAck bool) error {
 	c.mu.Lock()
 	p := c.port
 	c.mu.Unlock()
@@ -349,7 +376,7 @@ func (c *Client) SendRaw(to uint32, portnum mtproto.PortNum, payload []byte) err
 	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
 		Id:       c.nextPacketID(),
 		To:       to,
-		WantAck:  to != 0,
+		WantAck:  wantAck,
 		Priority: mtproto.MeshPacket_RELIABLE,
 		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
 			Portnum: portnum,

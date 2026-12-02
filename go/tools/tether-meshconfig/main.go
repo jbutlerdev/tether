@@ -27,6 +27,8 @@ import (
 
 func main() {
 	port := flag.String("port", "/dev/ttyACM0", "serial console port")
+	fixed := flag.Bool("fixed", true, "with -lat/-lon: pin the position; -fixed=false un-pins so GNSS wins when available")
+	reboot := flag.Int("reboot", 0, "reboot the node after N seconds (0 = no)")
 	ping := flag.Bool("ping", false, "request an immediate nodeinfo rebroadcast (public-key refresh)")
 	name := flag.String("name", "", "set node long name")
 	region := flag.String("region", "", "LoRa region (US)")
@@ -118,21 +120,47 @@ func main() {
 		sent++
 	}
 
-	if *lat != 0 && *lon != 0 {
+	if (*lat != 0 && *lon != 0) || !*fixed {
 		pos := &mtproto.Position{
 			LatitudeI:      proto.Int32(int32(*lat * 1e7)),
 			LongitudeI:     proto.Int32(int32(*lon * 1e7)),
 			Altitude:       proto.Int32(int32(*alt)),
 			LocationSource: mtproto.Position_LOC_MANUAL,
 		}
-		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetFixedPosition{
-			SetFixedPosition: pos,
+		_ = pos // used below in set_fixed_position
+		if *lat != 0 && *lon != 0 {
+			am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetFixedPosition{
+				SetFixedPosition: pos,
+			}}
+			if err := b.Client().SendAdmin(mynum, am); err != nil {
+				fmt.Fprintln(os.Stderr, "set_fixed_position:", err)
+				os.Exit(1)
+			}
+		}
+		// ...and PIN it: without position.fixed_position=true the
+		// node treats the injected position as a one-off estimate and
+		// its own (bogus, for a headless node) position wins on the
+		// next publish.
+		pcfg := &mtproto.Config{PayloadVariant: &mtproto.Config_Position{
+			Position: &mtproto.Config_PositionConfig{FixedPosition: *fixed},
 		}}
-		if err := b.Client().SendAdmin(mynum, am); err != nil {
-			fmt.Fprintln(os.Stderr, "set_fixed_position:", err)
+		if err := b.Client().SendAdmin(mynum, &mtproto.AdminMessage{
+			PayloadVariant: &mtproto.AdminMessage_SetConfig{SetConfig: pcfg},
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "set position.fixed_position:", err)
 			os.Exit(1)
 		}
-		fmt.Printf("fixed position lat=%v lon=%v alt=%d (node will announce)\n", *lat, *lon, *alt)
+		fmt.Printf("position: fixed_position=%v lat=%v lon=%v (node will announce)\n", *fixed, *lat, *lon)
+		sent++
+	}
+
+	if *reboot > 0 {
+		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_RebootSeconds{RebootSeconds: int32(*reboot)}}
+		if err := b.Client().SendAdmin(mynum, am); err != nil {
+			fmt.Fprintln(os.Stderr, "reboot:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("reboot in %ds\n", *reboot)
 		sent++
 	}
 
