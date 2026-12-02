@@ -226,3 +226,37 @@ was deaf by t+5).
 * ESP32-S3 re-enumeration shuffles `/dev/ttyACM*` — always resolve the
   port by udev `ID_VENDOR_ID` (303a = LilyGo, 239a = RAK), never by
   name.
+
+## ThinkNode M5 resurrection (2026-12-02)
+
+**It is an ESP32-S3, not an nRF52840.** `hw_model=107` =
+`THINKNODE_M5` in the official protobufs ("Elecrow ThinkNode M5
+Meshtastic LoRa Signal Transceiver ESP32-S3"). All nRF-era assumptions
+about this board (DFU zips, WDT lore, "never flash it") were wrong.
+Its USB console is a CH9102 (1a86:7522) UART bridge → `/dev/ttyUSB0`.
+
+**"Dead TX" was a software wound, not hardware.** The unit exhibited
+the pathological signature: RX decoded everything (fresh SNRs for all
+peers), telemetry reported TxDone + nonzero `air_util_tx`, yet zero
+listeners (bridge, anchor) ever heard a packet. Diagnosis "PA dead,
+RMA it" was WRONG. A clean flash of the correct upstream
+`thinknode_m5` ESP32-S3 build (2.7.26.54e0d8d, esptool over the UART
+bridge, full erase, factory.bin@0x0 + littlefs@**0x300000** — 4 MB
+part, NOT the MVS's 0x3c0000) restored TX completely: it is now heard
+by every node, and an anchor→oracle PKC DM was received and verified
+on its own serial API.
+
+Procedure recap (repeatable): `pio run -e thinknode_m5` (from the
+stock tree) → esptool erase/write → `tether-meshconfig -port
+/dev/ttyUSB0 -name ... -region US -preset long_fast -hop-limit 3 -ping
+-reboot 5` → force a nodeinfo rebroadcast later with `-ping` (peers
+need its 32-byte public key for PKC DMs; absence looks exactly like
+"not sending its public key" until the rebroadcast lands).
+
+**Diagnostics that cracked it** (all merged): `-show` (region/PHY/
+txEnabled + neighbour table with per-node `pk_len`), the debug-UART
+`air_util_tx` reading (radio TIME on air, independent of radiation),
+`tether-observe` on a second node as an independent listener, and the
+anchor-side DM receipt check. Note the ESP32-S3 consoles ignore plain
+pyserial opens — only the Go client's DTR-edge `wakeConsole()` gets
+through; a "silent" python probe is usually a false negative.
