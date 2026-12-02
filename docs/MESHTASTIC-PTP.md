@@ -180,3 +180,49 @@ Companion fixes this came in with (all live-tested against
 * **TCP transport** (`tcp://host:4403`) for networked nodes
   (meshzerod Pi). Identical framing; keepalive = empty `ToRadio{}`
   every 60 s (firmware `SERIAL_CONNECTION_TIMEOUT` is 15 min).
+
+## MVS power-aware sleep (2026-12-02)
+
+**Symptom:** the T3-S3 MVS, plugged into USB, went deaf for hours — no
+rollcall answer, no overheard packets, while its serial console stayed
+perfectly responsive (a sleeping ESP32 does not answer `want_config`,
+so it was light sleep with a stalled RX pump, not deep sleep).
+
+**Root cause (stock firmware source):** `isPowered()` in
+`src/PowerFSM.cpp` short-circuits to "always external" only when the
+build defines *no* power source at all. `tlora-t3s3-v1` defines
+`BATTERY_PIN=1` but **not** `HAS_AXP2101` and has no `EXT_PWR_DETECT`,
+so PowerFSM falls into the battery logic with `powerStatus->getHasUSB()
+== false` forever: it believes "on battery" even at 100 % charging,
+enters power-saving, and light-sleeps after `config.power.ls_secs`
+(300 s default). There is **no config knob** that makes this board
+power-source aware — awareness lives in the PMIC driver that the
+variant never compiles.
+
+**Stopgap (applied, config-only):** `tether-meshconfig -port /dev/ttyACM2
+-ls-secs 4294967295` pins `power.ls_secs` so PowerFSM's
+`secsSlept < ls_secs` gate never fires. Verified: node answers rollcall
+after reboots; idle test at t+11 min must still answer (old behaviour
+was deaf by t+5).
+
+**Proper cure (fork milestone — do it with the voice module):**
+1. Probe I2C for an AXP2101 (0x34/0x35) on both buses (RTC GPIO 45/42,
+   OLED GPIO 17/18). If present — LilyGo T3-S3 revisions carry one — add
+   `-D HAS_AXP2101=1` to our variant env; the Axp2101 driver feeds
+   `powerStatus->getHasUSB()` and PowerFSM becomes genuinely
+   power-source aware for free (POWER state on USB, light sleep only on
+   battery).
+2. If absent, find the charge-IC CHRG/VBUS net and wire it as
+   `EXT_PWR_DETECT` (firmware `isVbusIn()` reads it).
+3. Battery telemetry comes free with either (INA or ADC), which the
+   console battery column will use.
+
+**Client-side lessons from the same hunt:**
+* The single PhoneAPI session is *exclusive*: concurrent tools (and
+  `timeout`-killed clients!) make the node mute for ~15 min
+  (`SERIAL_CONNECTION_TIMEOUT`). `InitGrace` now attaches on
+  `my_info` alone rather than dead-ending; tools must run strictly
+  one-at-a-time against a port.
+* ESP32-S3 re-enumeration shuffles `/dev/ttyACM*` — always resolve the
+  port by udev `ID_VENDOR_ID` (303a = LilyGo, 239a = RAK), never by
+  name.
