@@ -96,6 +96,8 @@ func main() {
 	interval := flag.Duration("interval", 5*time.Minute, "max time between pushes (push sooner when moving)")
 	moved := flag.Float64("moved", 50, "push when the fix moved more than this many metres")
 	verbose := flag.Bool("v", false, "verbose")
+	fbLat := flag.Float64("fallback-lat", 0, "push this lat when GPS has no fix (indoor headless Pi)")
+	fbLon := flag.Float64("fallback-lon", 0, "push this lon when GPS has no fix")
 	toStr := flag.String("to", "broadcast", "destination node num (decimal/hex 0x..), default broadcast")
 	flag.Parse()
 	var dest uint64 = 0xFFFFFFFF
@@ -149,6 +151,40 @@ func main() {
 	// restart; the module's power-save sleep was never the culprit.
 	var last fix
 	var lastPush time.Time
+	push := func(f fix) bool {
+		pos := &mtproto.Position{
+			LatitudeI:      proto.Int32(int32(f.lat * 1e7)),
+			LongitudeI:     proto.Int32(int32(f.lon * 1e7)),
+			LocationSource: mtproto.Position_LOC_MANUAL,
+			Time:           uint32(time.Now().Unix()),
+		}
+		blob, err := proto.Marshal(pos)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "marshal position:", err)
+			return false
+		}
+		if err := client.SendRawAck(uint32(dest), mtproto.PortNum_POSITION_APP, blob, false); err != nil {
+			fmt.Fprintln(os.Stderr, "push:", err)
+			return false
+		}
+		last, lastPush = f, time.Now()
+		fmt.Printf("pushed %.6f %.6f\n", f.lat, f.lon)
+		return true
+	}
+	// Indoor headless reality: the ATGM336H often never gets a fix. When
+	// -fallback-lat/-lon are set and nothing valid has been pushed for
+	// -interval, keep the fleet map honest with the known-install coords.
+	if *fbLat != 0 || *fbLon != 0 {
+		go func() {
+			fb := fix{lat: *fbLat, lon: *fbLon, ok: true}
+			for {
+				time.Sleep(30 * time.Second)
+				if time.Since(lastPush) >= *interval {
+					push(fb)
+				}
+			}
+		}()
+	}
 	br := bufio.NewReader(sp)
 	for {
 		line, err := br.ReadString('\n')

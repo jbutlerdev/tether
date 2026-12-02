@@ -367,6 +367,7 @@ func (c *Client) SendText(to uint32, text string) error {
 	}
 	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
 		Id:       c.nextPacketID(),
+		HopLimit: c.hopLimit(),
 		To:       to,
 		WantAck:  to != 0,
 		Priority: mtproto.MeshPacket_RELIABLE,
@@ -399,12 +400,63 @@ func (c *Client) SendRawAck(to uint32, portnum mtproto.PortNum, payload []byte, 
 	}
 	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
 		Id:       c.nextPacketID(),
+		HopLimit: c.hopLimit(),
 		To:       to,
 		WantAck:  wantAck,
 		Priority: mtproto.MeshPacket_RELIABLE,
 		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
 			Portnum: portnum,
 			Payload: payload,
+		}},
+	}}})
+}
+
+// hopLimit returns the LoRa hop_limit from the node's own config (filled
+// at config_complete), defaulting to 3. Firmware only backfills hop_limit
+// for API packets that set want_ack (Router.cpp: RX_SRC_USER && want_ack &&
+// hop_limit == 0), so wantAck=false injections with hop 0 never reach the
+// air — a silent killer for background broadcasts (position heartbeats,
+// neighbour info). Stamp it ourselves.
+func (c *Client) hopLimit() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfgLora != nil && c.cfgLora.GetHopLimit() > 0 {
+		return c.cfgLora.GetHopLimit()
+	}
+	return 3
+}
+
+// MyNodeNum returns the attached node's number (0 before handshake).
+func (c *Client) MyNodeNum() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.myNodeNum
+}
+
+// SendNeighborInfoRequest injects a port-71 (NEIGHBORINFO_APP) packet
+// with want_response set. Any node that answers it registers the
+// requester in its neighbour table (handleReceivedProtobuf ->
+// updateNeighbors), and its reply registers us on their screen — the
+// bootstrap for freshly-flashed nodes whose table starts empty and
+// whose scheduled broadcasts stay silent while empty (and are floored
+// at 4 h anyway by min_neighbor_info_broadcast_secs).
+func (c *Client) SendNeighborInfoRequest(to uint32) error {
+	blob, _ := proto.Marshal(&mtproto.NeighborInfo{})
+	c.mu.Lock()
+	p := c.port
+	c.mu.Unlock()
+	if p == nil {
+		return errors.New("meshtastic: not connected")
+	}
+	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
+		Id:       c.nextPacketID(),
+		HopLimit: c.hopLimit(),
+		To:       to,
+		Priority: mtproto.MeshPacket_BACKGROUND,
+		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+			Portnum:      mtproto.PortNum_NEIGHBORINFO_APP,
+			Payload:      blob,
+			WantResponse: true,
 		}},
 	}}})
 }
@@ -578,6 +630,7 @@ func (c *Client) SendNodeinfoRequest() error {
 	}
 	return c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Packet{Packet: &mtproto.MeshPacket{
 		Id:       c.nextPacketID(),
+		HopLimit: c.hopLimit(),
 		To:       0xFFFFFFFF,
 		Priority: mtproto.MeshPacket_BACKGROUND,
 		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{

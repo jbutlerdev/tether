@@ -16,6 +16,8 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"strconv"
+	"strings"
 	"os"
 	"time"
 
@@ -24,6 +26,14 @@ import (
 	"github.com/jbutlerdev/tether/go/internal/radio"
 	"google.golang.org/protobuf/proto"
 )
+
+func mustProto(m proto.Message) []byte {
+	b, err := proto.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
 func main() {
 	port := flag.String("port", "/dev/ttyACM0", "serial console port")
@@ -38,6 +48,12 @@ func main() {
 	bw := flag.Int("bw", 0, "custom: bandwidth kHz (e.g. 250, 500)")
 	cr := flag.Int("cr", 0, "custom: coding rate 5-8")
 	hopLimit := flag.Int("hop-limit", 0, "set hop_limit (PTP: 3)")
+	posModule := flag.Bool("pos-module", true, "false disables the node's PositionModule broadcasts (for nodes whose position is operator-injected, e.g. gpspush on the anchor — otherwise the module re-broadcasts its stale boot-time fix every 15 min and re-pollutes peer maps)")
+	nbrList := flag.String("neighbor", "", "inject neighbour table (hexnum:snr[,hexnum:snr...]) broadcast over the air from this node — fills peers' neighbour screens now instead of in 4 h")
+	nbrReq := flag.String("neighbor-request", "", "inject a neighbour-info request (hex nodenum or 'bcast') — forces the target to answer and register us as neighbours")
+	role := flag.String("role", "", "device role: client | router (router never light-sleeps)")
+	forget := flag.String("forget", "", "remove a node (hex nodenum, comma-separated) from this node's nodedb — the cure for a stale PKC key after a peer was reflashed")
+	setTime := flag.Bool("set-time", false, "sync the node's RTC to this machine's clock (fixes UI '0 online' on never-synced nodes)")
 	neighborInfo := flag.Bool("neighbor-info", false, "enable the NeighborInfo module (feeds the screen's neighbours list)")
 	neighborSecs := flag.Int("neighbor-secs", 900, "NeighborInfo broadcast interval, seconds")
 	lsSecs := flag.Int("ls-secs", -1, "power.ls_secs: seconds idle before light sleep (huge = never; -1 = leave alone)")
@@ -196,11 +212,151 @@ func main() {
 		sent++
 	}
 
+	if !*posModule {
+		// Firmware replaces the WHOLE position config struct on this
+		// admin (AdminModule: config.position = payload.position), so
+		// carry the fixed flag too or we silently un-pin it.
+		// config.proto has no position.enabled — the documented way
+		// to silence the PositionModule is a maxint broadcast interval
+		// ("update only once at boot"). Firmware replaces the whole
+		// position config struct on this admin, so carry fixed too.
+		pcfg := &mtproto.Config{PayloadVariant: &mtproto.Config_Position{
+			Position: &mtproto.Config_PositionConfig{
+				PositionBroadcastSecs: 4294967295, FixedPosition: *fixed,
+			},
+		}}
+		if err := b.Client().SendAdmin(mynum, &mtproto.AdminMessage{
+			PayloadVariant: &mtproto.AdminMessage_SetConfig{SetConfig: pcfg},
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "silence position module: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("position module silenced (injected positions only)")
+		sent++
+	}
+
+	if *nbrList != "" {
+		var nbrs []*mtproto.Neighbor
+		for _, tok := range strings.Split(*nbrList, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			hexn, snrs, ok := strings.Cut(tok, ":")
+			if !ok {
+				fmt.Fprintf(os.Stderr, "bad -neighbor token %q (want hex:snr)\n", tok)
+				os.Exit(2)
+			}
+			v, err := strconv.ParseUint(strings.Trim(hexn, "!"), 16, 32)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bad neighbour nodenum %q: %v\n", hexn, err)
+				os.Exit(2)
+			}
+			snr, err := strconv.ParseFloat(snrs, 32)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bad neighbour snr %q: %v\n", snrs, err)
+				os.Exit(2)
+			}
+			nbrs = append(nbrs, &mtproto.Neighbor{
+				NodeId: uint32(v), Snr: float32(snr),
+				LastRxTime: uint32(time.Now().Unix()),
+			})
+		}
+		ni := &mtproto.NeighborInfo{Neighbors: nbrs, LastSentById: b.Client().MyNodeNum()}
+		if err := b.Client().SendRawAck(0xffffffff, mtproto.PortNum_NEIGHBORINFO_APP, mustProto(ni), false); err != nil {
+			fmt.Fprintf(os.Stderr, "neighbor inject: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("injected %d neighbour(s) over the air\n", len(nbrs))
+		sent++
+	}
+
+	if *nbrReq != "" {
+		dest := uint32(0xffffffff)
+		if *nbrReq != "bcast" {
+			v, err := strconv.ParseUint(strings.Trim(strings.TrimSpace(*nbrReq), "!"), 16, 32)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bad -neighbor-request %q: %v\n", *nbrReq, err)
+				os.Exit(2)
+			}
+			dest = uint32(v)
+		}
+		if err := b.Client().SendNeighborInfoRequest(dest); err != nil {
+			fmt.Fprintf(os.Stderr, "neighbor request: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("neighbour-info request sent to !%08x\n", dest)
+		sent++
+		time.Sleep(3 * time.Second) // let the reply flush out
+	}
+
+	if *role != "" {
+		var r mtproto.Config_DeviceConfig_Role
+		switch *role {
+		case "client":
+			r = mtproto.Config_DeviceConfig_CLIENT
+		case "router":
+			r = mtproto.Config_DeviceConfig_ROUTER
+		default:
+			fmt.Fprintln(os.Stderr, "role: client | router")
+			os.Exit(2)
+		}
+		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetConfig{
+			SetConfig: &mtproto.Config{PayloadVariant: &mtproto.Config_Device{
+				Device: &mtproto.Config_DeviceConfig{Role: r},
+			}},
+		}}
+		if err := b.Client().SendAdmin(mynum, am); err != nil {
+			fmt.Fprintf(os.Stderr, "set role: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("role set to %s\n", *role)
+		sent++
+	}
+
+	if *forget != "" {
+		for _, tok := range strings.Split(*forget, ",") {
+			tok = strings.Trim(strings.TrimSpace(tok), "!")
+			v, err := strconv.ParseUint(tok, 16, 32)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bad -forget nodenum %q: %v\n", tok, err)
+				os.Exit(2)
+			}
+			am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_RemoveByNodenum{
+				RemoveByNodenum: uint32(v),
+			}}
+			if err := b.Client().SendAdmin(mynum, am); err != nil {
+				fmt.Fprintf(os.Stderr, "remove %s:", tok, )
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			fmt.Printf("removed node !%s from nodedb\n", tok)
+			sent++
+		}
+	}
+
+	if *setTime {
+		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetTimeOnly{
+			SetTimeOnly: uint32(time.Now().Unix()),
+		}}
+		if err := b.Client().SendAdmin(mynum, am); err != nil {
+			fmt.Fprintln(os.Stderr, "set_time_only:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("clock set to %d\n", time.Now().Unix())
+		sent++
+	}
+
 	if *neighborInfo {
 		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetModuleConfig{
 			SetModuleConfig: &mtproto.ModuleConfig{PayloadVariant: &mtproto.ModuleConfig_NeighborInfo{
 				NeighborInfo: &mtproto.ModuleConfig_NeighborInfoConfig{
 					Enabled: true, UpdateInterval: uint32(*neighborSecs),
+					// without this, sendNeighborInfo() targets
+					// NO_LORA and the packet never hits the air —
+					// the node then never appears in any peer's
+					// neighbour list (anchor screen symptom).
+					TransmitOverLora: true,
 				},
 			}},
 		}}

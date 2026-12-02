@@ -362,3 +362,18 @@ func TestSendNodeinfoRequest(t *testing.T) {
 		t.Fatalf("requester id: %q", u.GetId())
 	}
 }
+
+// Firmware only backfills hop_limit for API packets that set want_ack
+// (Router.cpp), so wantAck=false injections with hop 0 never reach the
+// air. The client must stamp HopLimit itself (position heartbeats and
+// neighbour-info broadcasts were silently grounded by this for weeks).
+func TestClientStampsHopLimit(t *testing.T) {
+	c := New(Config{})
+	if got := c.hopLimit(); got != 3 {
+		t.Fatalf("default hopLimit = %d, want 3", got)
+	}
+	c.cfgLora = &mtproto.Config_LoRaConfig{HopLimit: 7}
+	if got := c.hopLimit(); got != 7 {
+		t.Fatalf("hopLimit from config = %d, want 7", got)
+	}
+}

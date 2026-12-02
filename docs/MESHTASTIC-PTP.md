@@ -260,3 +260,45 @@ txEnabled + neighbour table with per-node `pk_len`), the debug-UART
 anchor-side DM receipt check. Note the ESP32-S3 consoles ignore plain
 pyserial opens — only the Go client's DTR-edge `wakeConsole()` gets
 through; a "silent" python probe is usually a false negative.
+
+## TRAP #43 — the neighbour-info black hole (hop_limit 0 + the RX module gate)
+
+Symptom: a node never appears in another node's *neighbours* screen even
+though both hear each other's text/telemetry fine, SNRs excellent. The
+"missing" node's `neighbor_info` module reads `enabled=True`, yet no
+port-71 packet from it is ever heard on air.
+
+Three stacked causes, all silent:
+
+1. **`SendRawAck`-style API injections went out with `hop_limit = 0`.**
+   The firmware only backfills hop_limit for API packets *that set
+   want_ack* (`Router.cpp`: `src == RX_SRC_USER && want_ack &&
+   hop_limit == 0`), so `wantAck=false` background broadcasts were
+   grounded at TX with no NAK and no log. This killed our position
+   heartbeats, gpspush injections on stock nodes, and neighbour-info —
+   everything we send wantAck-less. The Go client now stamps
+   `HopLimit` from the node's own LoRa config (`hopLimit()`, default 3).
+   Regression test: `TestClientStampsHopLimit`.
+2. **Receiving side drops port 71 when its `neighbor_info` module is
+   disabled** (`Router.cpp`: "Neighbor info module is disabled, ignore
+   neighbor packet" — no log above DEBUG). Every node that should *see*
+   neighbours must have the module enabled, not just the sender:
+   `tether-meshconfig -neighbor-info` (also sets
+   `transmit_over_lora=true` — without that flag `sendNeighborInfo()`
+   targets `NO_LORA` and the packet never hits the air at all).
+3. **Chicken-and-egg**: a node with an empty neighbour table never
+   broadcasts (send is gated on `neighbors_count > 0`), and scheduled
+   broadcasts are floored at 4 h (`min_neighbor_info_broadcast_secs`).
+   Bootstrap with `tether-nbrinject -port <console> -neighbor
+   "hex:snr,hex:snr,..."`, which injects the operator-asserted table as
+   a port-71 broadcast through the node's own API (gpspush pattern). The
+   receiver's `handleReceivedProtobuf` registers both the payload's
+   neighbours *and* the sender.
+
+Side discovery: `position.enabled` doesn't exist in config.proto —
+silence a headless node's stale PositionModule re-broadcasts (which
+re-polluted peer maps with the boot-time fix every 15 min) with
+`tether-meshconfig -pos-module=false`, which sets
+`position_broadcast_secs = maxint` ("update only once at boot").
+`tether-gpspush -fallback-lat/-fallback-lon` keeps the map honest when
+an indoor ATGM336H never gets a fix.
