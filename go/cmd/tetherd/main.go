@@ -474,11 +474,17 @@ func main() {
 }
 
 // runMeshtasticTicker publishes the attached Meshtastic node DB to
-// the console: the node list (RF weather + the handheld once it runs
-// Meshtastic firmware) and the M5 pill (a node whose name matches
-// [meshtastic].m5_name, heard within 10 min — the stock heartbeat
-// period is ~1 h, so "recently seen" is deliberately generous).
+// the console: the node list and the M5 pill (a node whose name
+// matches [meshtastic].m5_name). EVERY status on the console is
+// derived here from the Meshtastic client — one liveness oracle, one
+// window (linkStale), real last-heard times. The browser renders
+// verdicts; it no longer keeps its own clocks.
 func (d *Daemon) runMeshtasticTicker(ctx context.Context) error {
+	stale := time.Duration(d.cfg.Meshtastic.LinkStaleMinutes) * time.Minute
+	if stale <= 0 {
+		stale = 10 * time.Minute
+	}
+	d.bus.SetLinkStale(stale)
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
@@ -486,7 +492,7 @@ func (d *Daemon) runMeshtasticTicker(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
-			nodes := DaemonMeshtastic.RadioNodes(10 * time.Minute)
+			nodes := DaemonMeshtastic.RadioNodes(stale)
 			d.bus.SetRadioNodes(nodes)
 			if t := DaemonMeshtastic.LastRx(); !t.IsZero() {
 				d.bus.SetBridgeHeartbeat(t)
@@ -496,12 +502,14 @@ func (d *Daemon) runMeshtasticTicker(ctx context.Context) error {
 				continue
 			}
 			for _, n := range nodes {
-				if !n.Alive {
-					continue
-				}
+				// Feed the pill with the node's TRUE last-heard,
+				// alive or not: the bus turns that into the online
+				// verdict with the same window the node list uses.
+				// (Skipping !alive here made the pill freeze at
+				// whatever it last stamped and lie both ways.)
 				if strings.Contains(strings.ToLower(n.Name), want) ||
 					strings.Contains(strings.ToLower(n.Short), want) {
-					d.bus.RecordM5Envelope("meshtastic", n.Num)
+					d.bus.RecordM5RadioHeard(n.LastHeard, "meshtastic", n.Num)
 					break
 				}
 			}

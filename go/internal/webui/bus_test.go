@@ -164,3 +164,33 @@ func TestBusSetBridgeHeartbeat(t *testing.T) {
 		t.Fatal("heartbeat resurrected faulted bridge")
 	}
 }
+
+// The M5 pill must reflect the Meshtastic node's REAL last-heard and
+// be judged with the SAME window as the node list — historically the
+// pill re-judged liveness in the browser with a 120 s window while the
+// server used 10 min, so an idle-but-healthy handheld showed "no link"
+// next to a node card reading "checked in 20 min ago".
+func TestM5RadioHeardSingleClock(t *testing.T) {
+	b := NewBus(10, 10)
+	heard := time.Now().Add(-6 * time.Minute) // idle client, fine
+	b.SetLinkStale(10 * time.Minute)
+	b.RecordM5RadioHeard(heard, "meshtastic", 0x62d92240)
+	snap := b.Snapshot()
+	if !snap.M5.Online {
+		t.Fatalf("6 min old heard within 10 min window must be online: %+v", snap.M5)
+	}
+	if !snap.M5.LastHeardAt.Equal(heard) {
+		t.Fatalf("LastHeardAt must be the node's true heard time, not now: %v vs %v", snap.M5.LastHeardAt, heard)
+	}
+	// Ticker re-firing with the same heard time must not invent
+	// activity (the old RecordM5Envelope stamped now every tick).
+	b.RecordM5RadioHeard(heard, "meshtastic", 0x62d92240)
+	if n := b.Snapshot().M5.EnvelopesRecv; n != 1 {
+		t.Fatalf("repeating same heard inflated envelopes: %d", n)
+	}
+	// Beyond the window -> offline (server says so; browser obeys).
+	b.RecordM5RadioHeard(time.Now().Add(-30*time.Minute), "meshtastic", 0x62d92240)
+	if b.Snapshot().M5.Online {
+		t.Fatal("30 min old heard must be offline with a 10 min window")
+	}
+}

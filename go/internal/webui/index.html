@@ -145,7 +145,6 @@
 <script src="/vendor/leaflet.js"></script>
 <script>
 const POLL_MS = 2000;
-const M5_ONLINE_S = 120;     // handheld heard in last 2 min = online
 const BRIDGE_STALE_S = 60;   // no bridge frame in 60 s = stale
 
 const $ = (id) => document.getElementById(id);
@@ -219,8 +218,7 @@ function nodeStatus(s, n) {
   }
   // handheld: online if the daemon heard any envelope from it lately
   const m = s.m5;
-  const live = m.last_heard_at &&
-    (Date.now() - new Date(m.last_heard_at)) / 1000 < M5_ONLINE_S;
+  const live = m.online;
   return live ? ['ok', 'online'] : ['warn', 'no link'];
 }
 const COLORS = { ok: '#3fb96f', warn: '#d9a03f', err: '#e05d5d' };
@@ -329,8 +327,9 @@ async function tick() {
     ...(b.last_error ? [['last err', b.last_error]] : [])]);
 
   const m = s.m5;
-  const mOnline = m.last_heard_at &&
-    (Date.now() - new Date(m.last_heard_at)) / 1000 < M5_ONLINE_S;
+  // One clock: the server already judged online with the link-stale
+  // window that also colours the node list. No browser-side window.
+  const mOnline = !!m.online;
   pill($('m5-pill'), mOnline ? 'ok' : 'err', mOnline ? 'online' : 'no link');
   kv($('m5-kv'), [
     ['last heard', ago(m.last_heard_at)], ['envelopes', m.envelopes_recv],

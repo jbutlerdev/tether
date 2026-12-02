@@ -85,6 +85,12 @@ type M5State struct {
 	EnvelopesRecv uint64    `json:"envelopes_recv"`
 	LastMsgType   string    `json:"last_msg_type,omitempty"`
 	LastSenderID  uint32    `json:"last_sender_id,omitempty"`
+	// Online is the SERVER's verdict (heard within the link-stale
+	// window). The browser must never re-judge liveness with its
+	// own clock/threshold — that split-brain made the M5 pill
+	// disagree with the node list (pill: 120 s window, list: 10
+	// min), so an idle-but-fine handheld showed "no link".
+	Online bool `json:"online"`
 }
 
 // STTState is the health of the network STT service (the lab voice
@@ -141,6 +147,9 @@ type Bus struct {
 	transcripts []TranscriptEntry
 	maxTraffic  int
 	maxTrans    int
+	// linkStale is the single liveness window shared by the node
+	// list and the M5 pill (Meshtastic is the only liveness oracle).
+	linkStale time.Duration
 }
 
 // NewBus creates an empty Bus. maxTraffic and maxTrans bound the
@@ -248,7 +257,8 @@ func (b *Bus) RecordTraffic(e TrafficEntry) {
 }
 
 // RecordM5Envelope records that an envelope from the handheld was
-// observed (drives the "M5 last heard" connection indicator).
+// observed (drives the "M5 last heard" connection indicator). Legacy
+// frame-protocol path; stamps "now" because the frame just arrived.
 func (b *Bus) RecordM5Envelope(msgType string, senderID uint32) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -256,6 +266,36 @@ func (b *Bus) RecordM5Envelope(msgType string, senderID uint32) {
 	b.m5.EnvelopesRecv++
 	b.m5.LastMsgType = msgType
 	b.m5.LastSenderID = senderID
+}
+
+// RecordM5RadioHeard records a Meshtastic-derived observation of the
+// handheld: at is the node's REAL last-heard time (nodedb/overheard
+// merge), not the ticker's now — otherwise the pill's clock drifts
+// from the node cards by up to a tick and they contradict each other.
+func (b *Bus) RecordM5RadioHeard(at time.Time, msgType string, senderID uint32) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// The radio path is a gauge (the client re-reads the node's
+	// last-heard every tick), so the source value always wins —
+	// including backwards, e.g. after a node reboot rewrites nodedb.
+	// Counters only advance on genuinely newer observations.
+	if at.After(b.m5.LastHeardAt) {
+		b.m5.EnvelopesRecv++
+	}
+	b.m5.LastHeardAt = at
+	b.m5.LastMsgType = msgType
+	b.m5.LastSenderID = senderID
+}
+
+// SetLinkStale sets the shared online/offline window (<= 0 keeps the
+// default). Call before serving.
+func (b *Bus) SetLinkStale(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.linkStale = d
 }
 
 // RecordTranscript appends one STT result to the transcript ring.
@@ -280,6 +320,11 @@ func (b *Bus) Snapshot() Snapshot {
 		Bridge: b.bridge,
 		M5:     b.m5,
 	}
+	stale := b.linkStale
+	if stale <= 0 {
+		stale = 10 * time.Minute
+	}
+	snap.M5.Online = !snap.M5.LastHeardAt.IsZero() && snap.Now.Sub(snap.M5.LastHeardAt) <= stale
 	snap.Nodes = append([]Node(nil), b.nodes...)
 	snap.RadioNodes = append([]RadioNode(nil), b.radioNodes...)
 	snap.Traffic = append([]TrafficEntry(nil), b.traffic...)

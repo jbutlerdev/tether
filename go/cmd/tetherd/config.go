@@ -77,6 +77,10 @@ type MeshtasticConfig struct {
 	Lat         float64 `toml:"lat"`
 	Lon         float64 `toml:"lon"`
 	PingMinutes int     `toml:"ping_minutes"`
+	// LinkStaleMinutes is THE liveness window for every console
+	// status (node list AND the MVS pill) — one clock, derived from
+	// the Meshtastic client's merged last-heard. Default 10.
+	LinkStaleMinutes int `toml:"link_stale_minutes"`
 }
 
 // SerialConfig is the USB-serial port to the RAK4631 bridge.
