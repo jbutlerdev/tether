@@ -1,5 +1,31 @@
 # Tether hardware variants
 
+## Fleet silicon map (read this first)
+
+**The RAK4631 bridge is the ONLY nRF52840 in the lab.** Every other
+radio board — both handhelds and the ThinkNode — is **ESP32-S3 +
+SX1262**. Misremembering this once produced a false "dead PA" verdict
+on a healthy ThinkNode (see `MESHTASTIC-PTP.md`, "ThinkNode M5
+resurrection").
+
+| Node | Board | SoC | Radio | Flash path | Console quirks |
+|---|---|---|---|---|---|
+| Tether Bridge `!39a17f37` | RAK WisCore RAK4631 | **nRF52840** | SX1262 | nrfutil serial DFU (1200-baud DTR entry) | CDC ACM reports disconnect; `air_util_tx` telemetry available |
+| Tether MVS `!62d92240` | LILYGO T3-S3 (tlora-t3s3-v1) | **ESP32-S3** | SX1262 | esptool (`factory.bin@0x0`) | USB-Serial-JTAG: needs DTR **edge** to service console RX (Go client `wakeConsole()`); re-enumerates and shuffles `/dev/ttyACM*` — resolve by udev `ID_VENDOR_ID` (303a), never port name |
+| Tether Oracle `!f68fa42c` | ELECROW ThinkNode M5 (upstream `hw_model=107` = `THINKNODE_M5`) | **ESP32-S3** | SX1262 | esptool via CH9102 UART bridge (`1a86:7522` → `/dev/ttyUSB0`); littlefs at **0x300000** on the 4 MB part | same S3 console quirks |
+| Tether Anchor `!af90d420` | Raspberry Pi + SX1262 HAT (meshzerod) | Linux (BCM) | SX1262 | n/a (apt / git) | TCP API on :4403 |
+
+Consequences that keep biting:
+- **Never** apply nRF lore (UF2, DFU zips, WDT registers, softdevice)
+  to MVS/ThinkNode; never apply esptool flows to the RAK.
+- ESP32-S3 consoles are *nearly* mute to plain pyserial opens; if a
+  python probe sees zero bytes, suspect the missing DTR edge (or a
+  zombie PhoneAPI session from a killed client — 15 min lockout)
+  before believing the node is broken.
+- Meshtastic env names: `rak4631` (bridge), `tlora-t3s3-v1` (MVS),
+  `thinknode_m5` (Oracle). The last two are esp32s3 variants.
+
+
 Tether's M5-family firmware builds for multiple ESP32-S3 + SX1262
 boards. The active variant is a **build-time Kconfig choice**
 (`CONFIG_TETHER_BOARD_M5` / `CONFIG_TETHER_BOARD_T3S3_MVSR`) selected

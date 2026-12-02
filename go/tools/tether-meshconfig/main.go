@@ -38,6 +38,8 @@ func main() {
 	bw := flag.Int("bw", 0, "custom: bandwidth kHz (e.g. 250, 500)")
 	cr := flag.Int("cr", 0, "custom: coding rate 5-8")
 	hopLimit := flag.Int("hop-limit", 0, "set hop_limit (PTP: 3)")
+	neighborInfo := flag.Bool("neighbor-info", false, "enable the NeighborInfo module (feeds the screen's neighbours list)")
+	neighborSecs := flag.Int("neighbor-secs", 900, "NeighborInfo broadcast interval, seconds")
 	lsSecs := flag.Int("ls-secs", -1, "power.ls_secs: seconds idle before light sleep (huge = never; -1 = leave alone)")
 	lat := flag.Float64("lat", 0, "fixed position latitude (deg)")
 	lon := flag.Float64("lon", 0, "fixed position longitude (deg)")
@@ -191,6 +193,22 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("reboot in %ds\n", *reboot)
+		sent++
+	}
+
+	if *neighborInfo {
+		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetModuleConfig{
+			SetModuleConfig: &mtproto.ModuleConfig{PayloadVariant: &mtproto.ModuleConfig_NeighborInfo{
+				NeighborInfo: &mtproto.ModuleConfig_NeighborInfoConfig{
+					Enabled: true, UpdateInterval: uint32(*neighborSecs),
+				},
+			}},
+		}}
+		if err := b.Client().SendAdmin(mynum, am); err != nil {
+			fmt.Fprintln(os.Stderr, "set neighbor_info:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("neighbor_info enabled (interval %ds)\n", *neighborSecs)
 		sent++
 	}
 
