@@ -38,6 +38,7 @@ func main() {
 	bw := flag.Int("bw", 0, "custom: bandwidth kHz (e.g. 250, 500)")
 	cr := flag.Int("cr", 0, "custom: coding rate 5-8")
 	hopLimit := flag.Int("hop-limit", 0, "set hop_limit (PTP: 3)")
+	lsSecs := flag.Int("ls-secs", -1, "power.ls_secs: seconds idle before light sleep (huge = never; -1 = leave alone)")
 	lat := flag.Float64("lat", 0, "fixed position latitude (deg)")
 	lon := flag.Float64("lon", 0, "fixed position longitude (deg)")
 	alt := flag.Int("alt", 0, "fixed position altitude (m)")
@@ -190,6 +191,20 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("reboot in %ds\n", *reboot)
+		sent++
+	}
+
+	if *lsSecs >= 0 {
+		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetConfig{
+			SetConfig: &mtproto.Config{PayloadVariant: &mtproto.Config_Power{
+				Power: &mtproto.Config_PowerConfig{LsSecs: uint32(*lsSecs)},
+			}},
+		}}
+		if err := b.Client().SendAdmin(mynum, am); err != nil {
+			fmt.Fprintln(os.Stderr, "set power.ls_secs:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("set power.ls_secs=%d\n", *lsSecs)
 		sent++
 	}
 

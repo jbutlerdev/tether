@@ -129,7 +129,17 @@ func (b *Bridge) Init(ctx context.Context, _ radio.Preset) error {
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		if num, ok, _ := b.client.MyNode(); num != 0 && ok {
+		num, ok, _ := b.client.MyNode()
+		if num != 0 && ok {
+			return nil
+		}
+		if num != 0 && time.Now().After(deadline) {
+			// my_info landed but the node never (re-)streamed its
+			// config: a stale PhoneAPI session from a previous client
+			// suppresses the stream until SERIAL_CONNECTION_TIMEOUT
+			// (~15 min) expires. The session is fully usable — sends,
+			// admin, and packets all flow — so treat it as attached
+			// rather than dead-ending every second connect.
 			return nil
 		}
 		if time.Now().After(deadline) {
