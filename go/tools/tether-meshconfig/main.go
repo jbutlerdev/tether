@@ -48,6 +48,7 @@ func main() {
 	bw := flag.Int("bw", 0, "custom: bandwidth kHz (e.g. 250, 500)")
 	cr := flag.Int("cr", 0, "custom: coding rate 5-8")
 	hopLimit := flag.Int("hop-limit", 0, "set hop_limit (PTP: 3)")
+	posPrec := flag.Int("pos-precision", 0, "set the primary channel's position_precision (bits); meshzerod's 2.3-era default 14 quantizes every position to a ~2.2 km grid — 19 ≈ 7 m")
 	posModule := flag.Bool("pos-module", true, "false disables the node's PositionModule broadcasts (for nodes whose position is operator-injected, e.g. gpspush on the anchor — otherwise the module re-broadcasts its stale boot-time fix every 15 min and re-pollutes peer maps)")
 	nbrList := flag.String("neighbor", "", "inject neighbour table (hexnum:snr[,hexnum:snr...]) broadcast over the air from this node — fills peers' neighbour screens now instead of in 4 h")
 	nbrReq := flag.String("neighbor-request", "", "inject a neighbour-info request (hex nodenum or 'bcast') — forces the target to answer and register us as neighbours")
@@ -212,6 +213,30 @@ func main() {
 		sent++
 	}
 
+	if *posPrec > 0 {
+		// meshzerod-era channels carry ModuleSettings.position_precision;
+		// at the default 14 bits every position packet is quantized to
+		// ~0.022 degrees — our "stale position" ghost was actually the
+		// GPS push truncated onto that grid (42.0548 -> 42.0610048).
+		// Full-replacement admin: carry the primary channel's identity.
+		ch := &mtproto.Channel{
+			Index: 0,
+			Role:  mtproto.Channel_PRIMARY,
+			Settings: &mtproto.ChannelSettings{
+				ChannelNum: 0, Psk: []byte{1}, Name: "", Id: 0,
+				ModuleSettings: &mtproto.ModuleSettings{PositionPrecision: uint32(*posPrec)},
+			},
+		}
+		if err := b.Client().SendAdmin(mynum, &mtproto.AdminMessage{
+			PayloadVariant: &mtproto.AdminMessage_SetChannel{SetChannel: ch},
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "set position_precision: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("primary channel position_precision = %d bits\n", *posPrec)
+		sent++
+	}
+
 	if !*posModule {
 		// Firmware replaces the WHOLE position config struct on this
 		// admin (AdminModule: config.position = payload.position), so
@@ -219,10 +244,14 @@ func main() {
 		// config.proto has no position.enabled — the documented way
 		// to silence the PositionModule is a maxint broadcast interval
 		// ("update only once at boot"). Firmware replaces the whole
-		// position config struct on this admin, so carry fixed too.
+		// position config struct on this admin. Force fixed=false
+		// here: silencing the module means operator-injected
+		// positions (gpspush) are the only source, and a node with
+		// fixed_position=true EATS every injected position
+		// ("Ignore incoming position update from myself").
 		pcfg := &mtproto.Config{PayloadVariant: &mtproto.Config_Position{
 			Position: &mtproto.Config_PositionConfig{
-				PositionBroadcastSecs: 4294967295, FixedPosition: *fixed,
+				PositionBroadcastSecs: 4294967295, FixedPosition: false,
 			},
 		}}
 		if err := b.Client().SendAdmin(mynum, &mtproto.AdminMessage{

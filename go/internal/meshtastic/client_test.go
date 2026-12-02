@@ -377,3 +377,43 @@ func TestClientStampsHopLimit(t *testing.T) {
 		t.Fatalf("hopLimit from config = %d, want 7", got)
 	}
 }
+
+// The periodic want_config re-dump replays the firmware's cached
+// position; it must never revert a position learned from an overheard
+// POSITION_APP (this is what kept the anchor pinned to its boot-time
+// fix on the console map for days).
+func TestNodeInfoDumpDoesNotRevertAirPosition(t *testing.T) {
+	fn := newFake()
+	c := New(Config{OpenPort: func() (Port, error) { return fn, nil }, Now: func() time.Time { return time.Unix(1500, 0) }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Start(ctx, nil)
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_MyInfo{MyInfo: &mtproto.MyNodeInfo{MyNodeNum: 0x11}}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_ConfigCompleteId{ConfigCompleteId: 1}})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_NodeInfo{NodeInfo: &mtproto.NodeInfo{
+		Num: 0x42, User: &mtproto.User{LongName: "Anchor"}}}})
+	good, _ := proto.Marshal(&mtproto.Position{LatitudeI: proto.Int32(420548010), LongitudeI: proto.Int32(-711010230)})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_Packet{Packet: &mtproto.MeshPacket{
+		From: 0x42, To: 0xFFFFFFFF,
+		PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+			Portnum: mtproto.PortNum_POSITION_APP, Payload: good,
+		}},
+	}}})
+	// Later, the same node appears in a nodedb dump with a STALE position.
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_NodeInfo{NodeInfo: &mtproto.NodeInfo{
+		Num: 0x42, Position: &mtproto.Position{LatitudeI: proto.Int32(420610048), LongitudeI: proto.Int32(-711065600)},
+	}}})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, n := range c.Nodes() {
+			if n.Num == 0x42 && n.Lat != 0 {
+				if n.Lat > 42.05481 || n.Lat < 42.05480 || n.Lon > -71.101022 || n.Lon < -71.101024 {
+					t.Fatalf("stale dump clobbered air position: %+v", n)
+				}
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("air POSITION_APP never landed")
+}

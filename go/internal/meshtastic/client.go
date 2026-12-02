@@ -58,6 +58,12 @@ type NodeRecord struct {
 	SNR       float64
 	Battery   int32 // -1 unknown
 	LastHeard time.Time
+	// PosLive marks a position learned from an overheard
+	// POSITION_APP packet. Those beat nodedb dumps: the periodic
+	// want_config re-dump replays the firmware's (possibly stale,
+	// e.g. headless node with a dead GPS provider) cached
+	// position and silently reverts the live one.
+	PosLive bool `json:"-"`
 }
 
 // Packet is a decoded over-the-air packet handed to the sink.
@@ -259,10 +265,14 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 			if dec.GetPortnum() == mtproto.PortNum_POSITION_APP && p.GetFrom() != 0 {
 				var pos mtproto.Position
 				if err := proto.Unmarshal(dec.GetPayload(), &pos); err == nil && (pos.GetLatitudeI() != 0 || pos.GetLongitudeI() != 0) {
-					if rec, ok := c.nodes[p.GetFrom()]; ok {
-						rec.Lat = float64(pos.GetLatitudeI()) / 1e7
-						rec.Lon = float64(pos.GetLongitudeI()) / 1e7
+					rec, ok := c.nodes[p.GetFrom()]
+					if !ok {
+						rec = &NodeRecord{Num: p.GetFrom(), Battery: -1}
+						c.nodes[p.GetFrom()] = rec
 					}
+					rec.Lat = float64(pos.GetLatitudeI()) / 1e7
+					rec.Lon = float64(pos.GetLongitudeI()) / 1e7
+					rec.PosLive = true
 				}
 			}
 		}
@@ -301,8 +311,10 @@ func (c *Client) upsertNodeInfo(ni *mtproto.NodeInfo) {
 			rec.ShortName = u.GetShortName()
 		}
 	}
-	if pos := ni.GetPosition(); pos != nil {
-		// latitude_i/longitude_i are degrees * 1e7.
+	if pos := ni.GetPosition(); pos != nil && !rec.PosLive {
+		// latitude_i/longitude_i are degrees * 1e7. Air-learned
+		// positions (PosLive) win: dumps replay stale firmware
+		// caches (anchor re-broadcast its boot-time fix for days).
 		if pos.GetLatitudeI() != 0 {
 			rec.Lat = float64(pos.GetLatitudeI()) / 1e7
 		}

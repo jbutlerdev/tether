@@ -302,3 +302,39 @@ re-polluted peer maps with the boot-time fix every 15 min) with
 `position_broadcast_secs = maxint` ("update only once at boot").
 `tether-gpspush -fallback-lat/-fallback-lon` keeps the map honest when
 an indoor ATGM336H never gets a fix.
+
+## TRAP #44 — position precision 14: the "stale position" ghost (2.2 km grid)
+
+Symptom: you inject a position (gpspush, set_fixed_position, whatever),
+the node's own journal logs `Set local position: lat=<correct>`,
+`Packet TX` fires — yet every capture on air and every peer map shows
+the *same wrong coordinates forever*, invariant to reboots, config
+rewrites, nodedb patches, and history wipes.
+
+It was never stale. The old-channel default `position_precision = 14`
+quantizes lat/lon to a 360/2^14 ≈ 0.022° ≈ 2.2 km grid before TX
+(firmware log: `Truncate phone position to channel precision 14`).
+Our `42.054801` truncated onto that grid is `42.0610048` — a value that
+looks like a cached ghost because it is *deterministic*. Prove it by
+injecting a probe with distinct coords: if the wire value lands on the
+same grid, precision is the culprit.
+
+Cure: `tether-meshconfig -pos-precision 19` (≈7 m) sets the primary
+channel's `ModuleSettings.position_precision`; reboot meshzerod
+(modules cache config at boot), push again, and the wire carries the
+true fix (`420548608` for our `420548010`).
+
+Meshzerod-specific facts learned the hard way in the same hunt:
+- `position.fixed_position = true` makes the PositionModule **eath**
+  every API-injected position ("Ignore incoming position update from
+  myself except for time"). Operator-injected nodes need
+  `fixed=false` — `-pos-module=false` now forces it (full-struct
+  replacement admin; the old `FixedPosition:*fixed` default re-pinned
+  it and haunted us for an hour).
+- `set_fixed_position` admin is **not implemented** in meshzerod
+  (only payload 3 = set_config is handled).
+- config/module changes are cached at boot: **restart meshzero** after
+  every admin config write or you measure the old config.
+- The Meshtastic **phone app** (wifi client) grabs the single ServerAPI
+  seat from time to time — old pylib CLI runs then die in `BrokenPipe`
+  loops. Close the app before scripted sessions.
