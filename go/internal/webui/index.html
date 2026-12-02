@@ -35,6 +35,12 @@
   .pill.ok { background:rgba(63,185,111,.15); color:var(--ok); }
   .pill.err { background:rgba(224,93,93,.15); color:var(--err); }
   .pill.warn { background:rgba(217,160,63,.15); color:var(--warn); }
+  /* Whole panel dims when the /api/state feed has been failing —
+     stale numbers on a frozen page must never look live. */
+  body.stale .kv, body.stale .pill, body.stale table { opacity:.4; }
+  body.stale::after { content:'feed down — values frozen'; position:fixed;
+    bottom:12px; right:14px; font-size:12px; padding:4px 10px;
+    border-radius:8px; background:rgba(224,93,93,.25); color:var(--err); }
   .kv { display:grid; grid-template-columns:auto 1fr; gap:2px 12px;
         margin-top:8px; font-size:12.5px; }
   .kv .k { color:var(--dim); }
@@ -89,7 +95,7 @@
     <div class="kv" id="bridge-kv"></div>
   </div>
   <div class="card">
-    <h2>LilyGo M5 handheld</h2>
+    <h2>LilyGo MVS handheld</h2>
     <span class="pill err" id="m5-pill">…</span>
     <div class="kv" id="m5-kv"></div>
   </div>
@@ -278,9 +284,17 @@ async function tick() {
   let s;
   try {
     s = await (await fetch('/api/state', {cache:'no-store'})).json();
+    window._lastOk = Date.now();
   } catch (e) {
-    pill($('bridge-pill'), 'err', 'console offline'); return;
+    // Render the last good snapshot dimmed, loudly marked stale —
+    // a silently frozen page previously kept showing "heard 5m ago"
+    // (climbing forever) after tetherd restarted under the tab.
+    const age = window._lastOk ? Math.round((Date.now() - window._lastOk) / 1000) : 1e9;
+    pill($('bridge-pill'), 'err', age > 300 ? 'no feed' : 'feed down ' + age + 's');
+    document.body.classList.add('stale');
+    return;
   }
+  document.body.classList.remove('stale');
   window._lastState = s;
   $('clock').textContent = new Date(s.now).toLocaleTimeString();
 
@@ -305,8 +319,11 @@ async function tick() {
     ['last heard', ago(m.last_heard_at)], ['envelopes', m.envelopes_recv],
     ['last type', m.last_msg_type || '—']]);
 
-  // Live Meshtastic node DB ([meshtastic].enabled mode).
-  const rn = s.radio_nodes || [];
+  // Live Meshtastic node DB ([meshtastic].enabled mode). Sorted by
+  // last-heard so the list is stable (name order shuffled as the
+  // daemon's map iteration re-arrived every refresh).
+  const rn = (s.radio_nodes || []).slice().sort((a, b) =>
+    (new Date(b.last_heard || 0) - new Date(a.last_heard || 0)));
   if (rn.length || s.bridge.port) {
     const aliveN = rn.filter(n => n.alive).length;
     pill($('mesh-pill'), aliveN ? 'ok' : 'err',
