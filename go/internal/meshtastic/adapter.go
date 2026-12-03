@@ -288,6 +288,20 @@ func (b *Bridge) heartbeatLoop(every time.Duration) {
 	tick := 0
 	for range t.C {
 		tick++
+		if tick%15 == 0 {
+			// Fleet NTP. The ESP32 handhelds/oracles have no
+			// battery-backed RTC: after any power cycle every
+			// last_heard stamps near-1970 and their screens show
+			// "0 online" forever. Nothing in the firmware heals
+			// RTC from overheard packets — set_time_only admin is
+			// the ONLY cure, and upstream accepts it over the air
+			// without an admin key (time is not sensitive).
+			now := uint32(time.Now().Unix())
+			_ = b.client.SendAdmin(0xFFFFFFFF, &mtproto.AdminMessage{
+				PayloadVariant: &mtproto.AdminMessage_SetTimeOnly{SetTimeOnly: now},
+			})
+			continue
+		}
 		// Alternate: presence position one beat, fleet rollcall the
 		// next — the console stays fresh both ways (our position in
 		// their rosters, their nodeinfos in ours).

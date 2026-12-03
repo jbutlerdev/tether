@@ -50,6 +50,7 @@ func main() {
 	hopLimit := flag.Int("hop-limit", 0, "set hop_limit (PTP: 3)")
 	posPrec := flag.Int("pos-precision", 0, "set the primary channel's position_precision (bits); meshzerod's 2.3-era default 14 quantizes every position to a ~2.2 km grid — 19 ≈ 7 m")
 	posModule := flag.Bool("pos-module", true, "false disables the node's PositionModule broadcasts (for nodes whose position is operator-injected, e.g. gpspush on the anchor — otherwise the module re-broadcasts its stale boot-time fix every 15 min and re-pollutes peer maps)")
+	tzdef := flag.String("timezone", "", "POSIX TZ string for the device clock display, e.g. America/New_York (EST5EDT,M3.2.0/2,M11.1.0/1)")
 	nbrList := flag.String("neighbor", "", "inject neighbour table (hexnum:snr[,hexnum:snr...]) broadcast over the air from this node — fills peers' neighbour screens now instead of in 4 h")
 	nbrReq := flag.String("neighbor-request", "", "inject a neighbour-info request (hex nodenum or 'bcast') — forces the target to answer and register us as neighbours")
 	role := flag.String("role", "", "device role: client | router (router never light-sleeps)")
@@ -210,6 +211,22 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("reboot in %ds\n", *reboot)
+		sent++
+	}
+
+	if *tzdef != "" {
+		// DeviceConfig is full-replaced by this admin; pass -role
+		// alongside if the node is not a plain client.
+		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetConfig{
+			SetConfig: &mtproto.Config{PayloadVariant: &mtproto.Config_Device{
+				Device: &mtproto.Config_DeviceConfig{Tzdef: *tzdef},
+			}},
+		}}
+		if err := b.Client().SendAdmin(mynum, am); err != nil {
+			fmt.Fprintf(os.Stderr, "set timezone: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("timezone = %s\n", *tzdef)
 		sent++
 	}
 

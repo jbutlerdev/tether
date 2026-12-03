@@ -348,3 +348,59 @@ func TestBridgeInitStaleSessionTolerance(t *testing.T) {
 	}
 	_ = b.Close()
 }
+
+// Every 15th heartbeat beat must broadcast set_time_only: ESP32 nodes
+// without a battery-backed RTC otherwise sit at epoch 0 after a power
+// cycle, stamping every last_heard near-1970 — which is exactly why
+// the MVS screen showed "0 online" while happily hearing the bridge
+// every minute. Nothing else in the firmware heals the clock.
+func TestHeartbeatBroadcastsTimeSync(t *testing.T) {
+	fn := handshakedFake()
+	b := &Bridge{
+		cfg:    BridgeCfg{Port: "x"},
+		pkts:   make(chan Packet, 8),
+		client: New(Config{OpenPort: func() (Port, error) { return fn, nil }}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := b.Init(ctx, mtradio.Preset{}); err != nil {
+		t.Fatal(err)
+	}
+	go b.heartbeatLoop(2 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		wire := <-fn.w
+		f, err := DecodeOne(bytes.NewReader(wire))
+		if err != nil {
+			continue
+		}
+		var tr mtproto.ToRadio
+		if err := proto.Unmarshal(f, &tr); err != nil {
+			continue
+		}
+		pk := tr.GetPacket()
+		d := pk.GetDecoded()
+		if d == nil || d.GetPortnum() != mtproto.PortNum_ADMIN_APP {
+			continue
+		}
+		var am mtproto.AdminMessage
+		if err := proto.Unmarshal(d.GetPayload(), &am); err != nil {
+			continue
+		}
+		if am.GetSetTimeOnly() > 1700000000 && pk.GetTo() == 0xFFFFFFFF {
+			return // broadcast set_time_only with a sane epoch
+		}
+	}
+	t.Fatal("heartbeat never broadcast set_time_only")
+}
+
+// drain discards any pending wire frames without blocking much.
+func drain() {
+	for {
+		select {
+		case <-time.After(50 * time.Millisecond):
+			return
+		default:
+		}
+	}
+}
