@@ -338,3 +338,53 @@ Meshzerod-specific facts learned the hard way in the same hunt:
 - The Meshtastic **phone app** (wifi client) grabs the single ServerAPI
   seat from time to time — old pylib CLI runs then die in `BrokenPipe`
   loops. Close the app before scripted sessions.
+
+## TRAP #45 — 2.7.26 rejects ALL unauthorized OTA AdminMessage (fleet NTP is serial-only)
+
+`AdminModule::handleReceivedProtobuf` (2.7.26) gates every OTA admin
+before the payload switch: allowed only as an admin *response*, from a
+local session (`mp.from == 0`, i.e. serial/API), on an enabled admin
+channel, or as a **PKC-encrypted packet from a public key listed in
+`security.admin_key`**. Everything else: `NOT_AUTHORIZED`, silently.
+The "set_time_only is not sensitive, allow it OTA" behaviour from
+older firmware is GONE. Consequences:
+
+- The bridge heartbeat's `set_time_only` broadcast is a no-op on
+  2.7.26 nodes (kept for a future fork that re-whitelists it — or for
+  downgrades). Do not trust it to heal clocks.
+- The ONLY clock heal without PKC key provisioning is the serial one:
+  `meshtastic.SetTimeOnce` (tetherd `m5_serial` loop, every 10 min).
+- Go-side PKC (x25519 + AES-CTR, firmware-compatible framing) is the
+  proper future path: set each node's `admin_key[0]` to the bridge's
+  public identity key, then time/admin flows OTA, authorized. Not yet
+  implemented in `internal/meshtastic`.
+
+## MVS coin-cell RTC was software-orphaned (the "0 online / no clock / no neighbours" triple)
+
+The T3-S3 MVS carries a **PCF8563-family PCF85063 RTC at I²C 0x51 on
+GPIO 42/45** (SDA 42 / SCL 45, INT 16) with a coin cell — verified in
+our own `board_t3s3_mvsr.h` from the tether-firmware bring-up. The
+stock `tlora_t3s3_v1` variant declares **no RTC at all** and puts its
+second I²C bus on 43/44 (which is UART0 on this board). The firmware
+never even scanned for the chip; the cell backed a chip nobody talked
+to. Every power cycle (or watchdog reboot) → RTC at 1970 →
+`getValidTime` returns 0 → every received packet stamps
+`last_heard = 0` → the nodes screen shows **0 online**, the neighbour
+table builder (90-min freshness filter) shows **no neighbours**, and
+the LCD clock never renders. All three "different" bugs, one root.
+
+Cure: `firmware/meshtastic-patches/tlora-t3s3-v1-mvs-rtc.patch` —
+`PCF85063_RTC 0x51`, primary bus 42/45, OLED bus moved to the
+declared secondary (18/17, where it physically is), plus
+`lewisxhe/SensorLib@0.3.4` via `${esp32s3_base.lib_deps}` (a bare
+`lib_deps` in the variant ini REPLACES the base list and breaks the
+nanopb build — the classic PlatformIO inheritance gotcha). After
+flashing, ONE `set_time_only` (tetherd heal does it automatically)
+primes the chip; the coin cell keeps it thereafter.
+
+Related gotcha discovered the hard way: a PhoneAPI client that writes
+bytes then vanishes extends the 15-min `SERIAL_CONNECTION_TIMEOUT`
+seat lockout **from its last write**, and each failed re-attach
+chains the lockout forward. If a console refuses `want_config` but
+debug logs flow, STOP probing for the full 15 min (or just reboot the
+node — a flash reset clears it).
