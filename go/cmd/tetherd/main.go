@@ -27,6 +27,7 @@
 package main
 
 import (
+	"path/filepath"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -267,6 +268,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if DaemonMeshtastic != nil {
 			goroutines++
 			go func() { errCh <- d.runMeshtasticTicker(d.ctx) }()
+			go func() { d.runM5ClockHeal(d.ctx) }()
 		}
 	}
 
@@ -471,6 +473,55 @@ func main() {
 		logger.Error("tetherd: run", "err", err)
 		os.Exit(1)
 	}
+}
+
+// runM5ClockHeal periodically docks the handheld's console for one
+// set_time_only frame. ESP32 boards have no battery-backed RTC, and
+// Meshtastic 2.7 refuses OTA time sets (legacy admin disabled), so a
+// power-cycled handheld stays at 1970 forever — which stamps every
+// last_heard near-1970 and leaves its screen at "0 online" even while
+// it hears the fleet fine. Serial admin needs no auth, so a 1-second
+// attach heals it. The session is opened + closed per heal so the
+// single PhoneAPI seat is otherwise free for the phone app.
+func (d *Daemon) runM5ClockHeal(ctx context.Context) {
+	path := d.cfg.Meshtastic.M5Serial
+	if path == "" {
+		return
+	}
+	heal := func() {
+		p := resolveVendorPort("303a", path)
+		if err := meshtastic.SetTimeOnce(p, 115200); err != nil {
+			d.logger.Warn("tetherd: m5 clock heal failed", "port", p, "err", err)
+			return
+		}
+		d.logger.Info("tetherd: m5 clock healed", "port", p)
+	}
+	heal() // docked-and-booted case: fix immediately
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			heal()
+		}
+	}
+}
+
+// resolveVendorPort returns /dev/<ttyACM*> whose USB device reports
+// idVendor == vendor (ESP32-S3 boards re-enumerate across ports),
+// falling back to prefer when no vendor match exists.
+func resolveVendorPort(vendor, prefer string) string {
+	matches, _ := filepath.Glob("/sys/class/tty/ttyACM*/device/idVendor")
+	for _, m := range matches {
+		b, err := os.ReadFile(m)
+		if err != nil || strings.TrimSpace(string(b)) != vendor {
+			continue
+		}
+		return "/dev/" + filepath.Base(filepath.Dir(m))
+	}
+	return prefer
 }
 
 // runMeshtasticTicker publishes the attached Meshtastic node DB to

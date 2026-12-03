@@ -1,0 +1,27 @@
+--- a/variants/esp32s3/tlora_t3s3_v1/variant.h
++++ b/variants/esp32s3/tlora_t3s3_v1/variant.h
+@@ -8,11 +8,20 @@
+ #define ADC_MULTIPLIER 2.11 // 2.0 + 10% for correction of display undervoltage.
+ #define ADC_CHANNEL ADC1_GPIO1_CHANNEL
+ 
+-#define I2C_SDA 18 // I2C pins for this board
+-#define I2C_SCL 17
++// TETHER MVS PATCH (see ~/src/tether/firmware/meshtastic-patches/):
++// the T3-S3 MVS puts the PMU bus (PCF85063 RTC @0x51, coin-cell
++// backed) on GPIO 42/45 and the SSD1306 on 17/18. Upstream
++// tlora-t3s3-v1 declares neither correctly (18/17 + UART0's 43/44)
++// and defines no RTC, so the onboard RTC was invisible and every
++// power cycle lost the clock (rx_time=0 -> "0 online", no clock,
++// empty neighbour table). Primary bus = RTC/PMU, secondary = OLED;
++// both buses are scanned, so the display still gets found.
++#define I2C_SDA 42 // PMU bus: PCF85063 RTC @ 0x51
++#define I2C_SCL 45
++#define PCF85063_RTC 0x51
+ 
+-#define I2C_SDA1 43
+-#define I2C_SCL1 44
++#define I2C_SDA1 18 // OLED bus: SSD1306 @ 0x3C
++#define I2C_SCL1 17
+ 
+ #define LED_POWER 37 // If defined we will blink this LED
+ #define BUTTON_PIN 0 // If defined, this will be used for user button presses,

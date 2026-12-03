@@ -71,6 +71,13 @@ type MeshtasticConfig struct {
 	// node; when seen recently it lights the console's M5 pill.
 	// Case-insensitive substring match.
 	M5Name string `toml:"m5_name"`
+	// M5Serial: console port of the docked handheld (e.g.
+	// /dev/ttyACM1). When set, tetherd periodically attaches there
+	// just long enough to send set_time_only — the only way to heal
+	// the RTC of an ESP32 node without a backup cell, since 2.7
+	// rejects every unauthorized OTA AdminMessage. The port is
+	// released between heals so the phone app / CLI keep working.
+	M5Serial string `toml:"m5_serial"`
 	// Base-station presence: fixed lat/lon (degrees) for the bridge's
 	// periodic POSITION_APP broadcast, and its period. PingMinutes 0
 	// disables; -1-style negative also disables via the adapter guard.

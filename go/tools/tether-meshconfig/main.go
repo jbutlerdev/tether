@@ -50,6 +50,7 @@ func main() {
 	hopLimit := flag.Int("hop-limit", 0, "set hop_limit (PTP: 3)")
 	posPrec := flag.Int("pos-precision", 0, "set the primary channel's position_precision (bits); meshzerod's 2.3-era default 14 quantizes every position to a ~2.2 km grid — 19 ≈ 7 m")
 	posModule := flag.Bool("pos-module", true, "false disables the node's PositionModule broadcasts (for nodes whose position is operator-injected, e.g. gpspush on the anchor — otherwise the module re-broadcasts its stale boot-time fix every 15 min and re-pollutes peer maps)")
+	gpsSet := flag.String("gps", "", "on|off: enable/disable the node's GNSS chip (ThinkNode M5 L76K etc). on also forces position.enabled and un-pins fixed_position")
 	tzdef := flag.String("timezone", "", "POSIX TZ string for the device clock display, e.g. America/New_York (EST5EDT,M3.2.0/2,M11.1.0/1)")
 	nbrList := flag.String("neighbor", "", "inject neighbour table (hexnum:snr[,hexnum:snr...]) broadcast over the air from this node — fills peers' neighbour screens now instead of in 4 h")
 	nbrReq := flag.String("neighbor-request", "", "inject a neighbour-info request (hex nodenum or 'bcast') — forces the target to answer and register us as neighbours")
@@ -211,6 +212,34 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("reboot in %ds\n", *reboot)
+		sent++
+	}
+
+	if *gpsSet != "" {
+		on := strings.EqualFold(*gpsSet, "on")
+		mode := mtproto.Config_PositionConfig_DISABLED
+		if on {
+			mode = mtproto.Config_PositionConfig_ENABLED
+		}
+		// Full-struct replacement: keep the fleet's broadcast cadence
+		// and smart-send, un-pin any fixed position so a GNSS fix
+		// wins outright. gps_mode (13) supersedes the deprecated
+		// gps_enabled (4); the firmware honors the enum.
+		pc := &mtproto.Config_PositionConfig{
+			GpsEnabled:         on,
+			GpsMode:            mode,
+			FixedPosition:      false,
+			PositionBroadcastSecs: 3600,
+			PositionBroadcastSmartEnabled: true,
+		}
+		am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetConfig{
+			SetConfig: &mtproto.Config{PayloadVariant: &mtproto.Config_Position{Position: pc}},
+		}}
+		if err := b.Client().SendAdmin(mynum, am); err != nil {
+			fmt.Fprintf(os.Stderr, "set gps: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("gps = %s (gps_mode=%v fixed=false)\n", *gpsSet, on)
 		sent++
 	}
 

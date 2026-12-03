@@ -25,7 +25,8 @@ import (
 	"sync"
 	"time"
 
-	mtproto "github.com/jbutlerdev/tether/go/internal/meshtastic/mtproto" // pkg name is `generated`
+	mtproto "github.com/jbutlerdev/tether/go/internal/meshtastic/mtproto"
+	"github.com/jbutlerdev/tether/go/internal/serial" // pkg name is `generated`
 	"google.golang.org/protobuf/proto"
 )
 
@@ -651,4 +652,58 @@ func (c *Client) SendNodeinfoRequest() error {
 			WantResponse: true,
 		}},
 	}}})
+}
+
+// SetTimeOnce briefly attaches to a node's console and sends
+// set_time_only (serial admin needs no authorization), then hangs up.
+// This is the ONLY way to heal the clock of ESP32 nodes without a
+// battery-backed RTC: 2.7 rejects every OTA AdminMessage unless it is
+// PKC-authorized (legacy admin is disabled by default), so a
+// power-cycled handheld's RTC stays at 1970 forever over the air —
+// which stamps every last_heard near-1970 and leaves its screen
+// showing "0 online" even while it hears the fleet every minute.
+func SetTimeOnce(path string, baud int) error {
+	var p Port
+	opened := make(chan struct{})
+	c := New(Config{OpenPort: func() (Port, error) {
+		var err error
+		p, err = serial.OpenSerialPort(path, baud)
+		if err == nil {
+			close(opened)
+			wakeConsole(p) // DTR edge + RTS released: without the
+			// full sequence (RTS=EN especially) the ESP32-S3
+			// console silently drops every ToRadio frame.
+		}
+		return p, err
+	}})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = c.Start(ctx, nil) }()
+	// Wait for the open + my_info (the admin is only honored once the
+	// node considers this a live PhoneAPI session with config loaded).
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-opened:
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if num := c.MyNodeNum(); num != 0 {
+			am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetTimeOnly{
+				SetTimeOnly: uint32(time.Now().Unix()),
+			}}
+			err := c.SendAdmin(num, am)
+			time.Sleep(400 * time.Millisecond) // let the firmware drain the frame
+			if p != nil {
+				_ = p.Close() // unblocks any pending read before ctx cancel
+			}
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if p != nil {
+		_ = p.Close()
+	}
+	return errors.New("meshtastic: SetTimeOnce: node never identified itself")
 }
