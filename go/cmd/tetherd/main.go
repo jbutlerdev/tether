@@ -27,6 +27,7 @@
 package main
 
 import (
+	"strconv"
 	"path/filepath"
 	"context"
 	"encoding/hex"
@@ -484,41 +485,76 @@ func main() {
 // attach heals it. The session is opened + closed per heal so the
 // single PhoneAPI seat is otherwise free for the phone app.
 func (d *Daemon) runM5ClockHeal(ctx context.Context) {
-	path := d.cfg.Meshtastic.M5Serial
-	if path == "" {
+	type dock struct {
+		label, path, vendor string
+	}
+	var docks []dock
+	if p := d.cfg.Meshtastic.M5Serial; p != "" {
+		docks = append(docks, dock{"m5", p, "303a"})
+	}
+	if p := d.cfg.Meshtastic.DockSerial; p != "" {
+		docks = append(docks, dock{"oracle", p, ""})
+	}
+	if len(docks) == 0 {
 		return
+	}
+	var nbrs []meshtastic.NeighborSeed
+	for _, e := range strings.Split(d.cfg.Meshtastic.FleetNeighbors, ",") {
+		e = strings.TrimSpace(e)
+		if e == "" {
+			continue
+		}
+		parts := strings.SplitN(e, ":", 2)
+		v, err := strconv.ParseUint(parts[0], 16, 32)
+		if err != nil {
+			continue
+		}
+		snr := float32(7.0)
+		if len(parts) == 2 {
+			if f, err := strconv.ParseFloat(parts[1], 32); err == nil {
+				snr = float32(f)
+			}
+		}
+		nbrs = append(nbrs, meshtastic.NeighborSeed{Num: uint32(v), Snr: snr})
 	}
 	// A failed attach still WRITES its want_config, which counts as
 	// contact for the firmware's 15-min PhoneAPI seat timeout — so
 	// healing on a fixed cadence while starved just extends the
-	// lockout forever (observed: back-to-back heals never got a
-	// reply). On failure, back off past the timeout instead.
+	// lockout forever. On failure, back off past the timeout.
 	const seatTimeout = 15 * time.Minute
-	heal := func() (backoff time.Duration) {
-		p := resolveVendorPort("303a", path)
-		if err := meshtastic.SetTimeOnce(p, 115200); err != nil {
-			d.logger.Warn("tetherd: m5 clock heal failed, backing off",
-				"port", p, "err", err, "backoff", seatTimeout+3*time.Minute)
-			return seatTimeout + 3*time.Minute
+	heal := func(k dock) (backoff time.Duration) {
+		p := k.path
+		if k.vendor != "" {
+			p = resolveVendorPort(k.vendor, k.path)
 		}
-		d.logger.Info("tetherd: m5 clock healed", "port", p)
+		if err := meshtastic.DockHeal(p, 115200, nbrs); err != nil {
+			d.logger.Warn("tetherd: dock heal failed, backing off",
+				"dock", k.label, "port", p, "err", err, "backoff", seatTimeout+3*time.Minute)
+			return seatTimeout + 3 * time.Minute
+		}
+		d.logger.Info("tetherd: dock healed", "dock", k.label, "port", p, "nbrs", len(nbrs))
 		return 10 * time.Minute
 	}
-	gap := heal() // docked-and-booted case: fix immediately
+	gaps := make([]time.Duration, len(docks))
+	next := make([]time.Time, len(docks))
+	for i, k := range docks {
+		gaps[i] = heal(k)
+		next[i] = time.Now().Add(gaps[i])
+	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
-	since := time.Duration(0)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			since += time.Minute
-			if since < gap {
-				continue
+		case now := <-t.C:
+			for i, k := range docks {
+				if now.Before(next[i]) {
+					continue
+				}
+				gaps[i] = heal(k)
+				next[i] = now.Add(gaps[i])
 			}
-			since = 0
-			gap = heal()
 		}
 	}
 }

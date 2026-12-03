@@ -78,6 +78,16 @@ type MeshtasticConfig struct {
 	// rejects every unauthorized OTA AdminMessage. The port is
 	// released between heals so the phone app / CLI keep working.
 	M5Serial string `toml:"m5_serial"`
+	// DockSerial: console port of a second docked node (the oracle
+	// on its CH9102 UART bridge). Healed like M5Serial, no vendor
+	// pinning (USB-bridge port names are stable).
+	DockSerial string `toml:"dock_serial"`
+	// FleetNeighbors: operator-asserted neighbour table injected on
+	// every dock heal ("hexnum:snr,hexnum:snr,..."). Keeps handheld
+	// screens honest even where the firmware neighbor_info loop is
+	// dead (some ESP32 builds report the module enabled yet never
+	// send port 71).
+	FleetNeighbors string `toml:"fleet_neighbors"`
 	// Base-station presence: fixed lat/lon (degrees) for the bridge's
 	// periodic POSITION_APP broadcast, and its period. PingMinutes 0
 	// disables; -1-style negative also disables via the adapter guard.

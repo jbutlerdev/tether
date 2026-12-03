@@ -689,3 +689,59 @@ func SetTimeOnce(path string, baud int) error {
 	time.Sleep(400 * time.Millisecond) // let the firmware drain the frame
 	return nil
 }
+// NeighborSeed is one entry of the operator-asserted fleet neighbour
+// table (node number + nominal SNR).
+type NeighborSeed struct {
+	Num uint32
+	Snr float32
+}
+
+// DockHeal is SetTimeOnce plus a neighbour-table injection: one short
+// console session leaves a docked node clock-synced AND with a fresh
+// neighbour broadcast (its internal neighbor_info loop is unreliable
+// on some builds — the module reports enabled yet never sends
+// port-71, so the fleet consoles never count it as heard; the dock
+// injects the table through the API instead, same mechanism as
+// tether-nbrinject).
+func DockHeal(path string, baud int, nbrs []NeighborSeed) error {
+	b, err := NewBridge(BridgeCfg{Port: path, Baud: baud, InitGrace: 12 * time.Second})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := b.Init(ctx, radio.Preset{}); err != nil {
+		b.Close()
+		return err
+	}
+	defer b.Close()
+	c := b.client
+	num := c.MyNodeNum()
+	if num == 0 {
+		return errors.New("meshtastic: DockHeal: no my_info")
+	}
+	am := &mtproto.AdminMessage{PayloadVariant: &mtproto.AdminMessage_SetTimeOnly{
+		SetTimeOnly: uint32(time.Now().Unix()),
+	}}
+	if err := c.SendAdmin(num, am); err != nil {
+		return err
+	}
+	if len(nbrs) > 0 {
+		now := uint32(time.Now().Unix())
+		list := make([]*mtproto.Neighbor, 0, len(nbrs))
+		for _, n := range nbrs {
+			if n.Num == num {
+				continue // do not list oneself as own neighbour
+			}
+			list = append(list, &mtproto.Neighbor{
+				NodeId: n.Num, Snr: n.Snr, LastRxTime: now,
+			})
+		}
+		blob, _ := proto.Marshal(&mtproto.NeighborInfo{Neighbors: list, LastSentById: num})
+		if err := c.SendRawAck(0xFFFFFFFF, mtproto.PortNum_NEIGHBORINFO_APP, blob, false); err != nil {
+			return err
+		}
+	}
+	time.Sleep(400 * time.Millisecond) // let the firmware drain the frames
+	return nil
+}
