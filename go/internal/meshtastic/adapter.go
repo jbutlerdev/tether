@@ -60,6 +60,7 @@ type Bridge struct {
 	client   *Client
 	pkts     chan Packet
 	textSink func(from uint32, fromName, text string)
+	cancel   context.CancelFunc // tears down the client session on Close
 }
 
 // SetTextSink installs (or replaces) the TEXT_MESSAGE_APP sink after
@@ -107,8 +108,10 @@ func (b *Bridge) Client() *Client { return b.client }
 // Init waits for the want_config handshake (my_info +
 // config_complete) so callers can treat "Init ok" as "board alive".
 func (b *Bridge) Init(ctx context.Context, _ radio.Preset) error {
+	sess, cancel := context.WithCancel(context.Background())
+	b.cancel = cancel
 	go func() {
-		_ = b.client.Start(context.Background(), func(p Packet) {
+		_ = b.client.Start(sess, func(p Packet) {
 			switch p.Portnum {
 			case uint32(mtproto.PortNum_TEXT_MESSAGE_APP):
 				if b.cfg.OnText != nil || b.textSink != nil {
@@ -198,7 +201,18 @@ func (b *Bridge) Receive(ctx context.Context) (*protocolpb.Envelope, error) {
 func (b *Bridge) SetChannel(ctx context.Context, ch radio.Channel) error { return nil }
 
 // Close is idempotent; the client loop stops when the port closes.
-func (b *Bridge) Close() error { return nil }
+// Close tears the PhoneAPI session down for real: cancelling the
+// session ctx unblocks the reader and the deferred port Close runs,
+// releasing the single console seat for the next client (phone app,
+// meshconfig, or the next dock-and-heal). A no-op Close previously
+// leaked the seat into the 15-min SERIAL_CONNECTION_TIMEOUT.
+func (b *Bridge) Close() error {
+	if b.cancel != nil {
+		b.cancel()
+		b.cancel = nil
+	}
+	return nil
+}
 
 // LastRx returns the instant any FromRadio frame arrived from the
 // attached node (zero if never): the Meshtastic-mode analogue of the
