@@ -502,7 +502,7 @@ func (d *Daemon) runM5ClockHeal(ctx context.Context) {
 			return seatTimeout + 3*time.Minute
 		}
 		d.logger.Info("tetherd: m5 clock healed", "port", p)
-		return 0
+		return 10 * time.Minute
 	}
 	gap := heal() // docked-and-booted case: fix immediately
 	t := time.NewTicker(time.Minute)
