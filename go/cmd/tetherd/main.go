@@ -488,23 +488,37 @@ func (d *Daemon) runM5ClockHeal(ctx context.Context) {
 	if path == "" {
 		return
 	}
-	heal := func() {
+	// A failed attach still WRITES its want_config, which counts as
+	// contact for the firmware's 15-min PhoneAPI seat timeout — so
+	// healing on a fixed cadence while starved just extends the
+	// lockout forever (observed: back-to-back heals never got a
+	// reply). On failure, back off past the timeout instead.
+	const seatTimeout = 15 * time.Minute
+	heal := func() (backoff time.Duration) {
 		p := resolveVendorPort("303a", path)
 		if err := meshtastic.SetTimeOnce(p, 115200); err != nil {
-			d.logger.Warn("tetherd: m5 clock heal failed", "port", p, "err", err)
-			return
+			d.logger.Warn("tetherd: m5 clock heal failed, backing off",
+				"port", p, "err", err, "backoff", seatTimeout+3*time.Minute)
+			return seatTimeout + 3*time.Minute
 		}
 		d.logger.Info("tetherd: m5 clock healed", "port", p)
+		return 0
 	}
-	heal() // docked-and-booted case: fix immediately
-	t := time.NewTicker(10 * time.Minute)
+	gap := heal() // docked-and-booted case: fix immediately
+	t := time.NewTicker(time.Minute)
 	defer t.Stop()
+	since := time.Duration(0)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			heal()
+			since += time.Minute
+			if since < gap {
+				continue
+			}
+			since = 0
+			gap = heal()
 		}
 	}
 }
