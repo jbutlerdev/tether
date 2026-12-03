@@ -417,3 +417,52 @@ func TestNodeInfoDumpDoesNotRevertAirPosition(t *testing.T) {
 	}
 	t.Fatal("air POSITION_APP never landed")
 }
+
+// The history sink must fire with the PACKET's timestamp (so a fork
+// module replaying an offline backlog lands on the historical
+// timeline), and fall back to arrival time for implausible clocks.
+func TestClientPositionSinkUsesPacketTime(t *testing.T) {
+	fn := newFake()
+	var got []PositionObs
+	c := New(Config{
+		OpenPort: func() (Port, error) { return fn, nil },
+		OnPosition: func(o PositionObs) { got = append(got, o) },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Start(ctx, nil) }()
+
+	mk := func(t uint32, lat, lon int32) {
+		lt, ln, al := lat, lon, int32(30)
+		payload, _ := proto.Marshal(&mtproto.Position{
+			LatitudeI: &lt, LongitudeI: &ln, Time: t, Altitude: &al,
+		})
+		fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_Packet{
+			Packet: &mtproto.MeshPacket{
+				From: 0x1111, To: 0xFFFFFFFF,
+				PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+					Portnum: mtproto.PortNum_POSITION_APP, Payload: payload,
+				}},
+			},
+		}})
+	}
+	mk(1700000000, 420548010, -711010230)   // plausible: packet time wins
+	mk(0, 420548011, -711010231)            // no time: arrival time
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(got) < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 obs got %d", len(got))
+	}
+	if !got[0].At.Equal(time.Unix(1700000000, 0)) {
+		t.Fatalf("packet time not honoured: %v", got[0].At)
+	}
+	if got[0].Lat != 42.0548010 || got[0].Alt != 30 {
+		t.Fatalf("decode mismatch: %+v", got[0])
+	}
+	if time.Since(got[1].At) > time.Minute {
+		t.Fatalf("zero packet time must fall back to now: %v", got[1].At)
+	}
+}

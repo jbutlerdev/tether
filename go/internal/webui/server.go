@@ -12,6 +12,7 @@
 package webui
 
 import (
+	"strconv"
 	"context"
 	"embed"
 	"encoding/json"
@@ -71,6 +72,11 @@ type Config struct {
 	// press + auto-release) — a reliable remote trigger that does
 	// not depend on the physically slow USB-CDC console input.
 	SendCommand func(text string) error
+	// History, when set, enables GET /api/history?hours=N&node=HEX
+	// (node optional). Returns stored position observations so the
+	// map can draw tracks (docs/MESHTASTIC-PTP.md "History").
+	History func(node uint32, hours float64) any
+
 	// SendRollcall, when set, enables POST /api/rollcall (Meshtastic
 	// fleet check-in: NODEINFO_APP + want_response broadcast).
 	SendRollcall func() error
@@ -157,6 +163,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/state", s.handleState)
 	mux.HandleFunc("POST /api/cmd", s.handleCmd)
 	mux.HandleFunc("POST /api/rollcall", s.handleRollcall)
+	mux.HandleFunc("GET /api/history", s.handleHistory)
 	mux.HandleFunc("GET /vendor/", s.handleVendor)
 	if s.cfg.TilesDir != "" {
 		mux.HandleFunc("GET /tiles/", s.handleTile)
@@ -279,6 +286,35 @@ func (s *Server) sttState(ctx context.Context) STTState {
 }
 
 // handleRollcall triggers the Meshtastic "everybody check in now"
+// handleHistory serves stored position tracks:
+//
+//	GET /api/history?hours=24[&node=62d92240]
+//
+// hours defaults to 24 and is capped at 90 days.
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.History == nil {
+		http.Error(w, "history disabled", http.StatusNotFound)
+		return
+	}
+	hours := 24.0
+	if v := r.URL.Query().Get("hours"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			hours = f
+		}
+	}
+	if hours > 24*90 {
+		hours = 24 * 90
+	}
+	var node uint32
+	if v := r.URL.Query().Get("node"); v != "" {
+		if u, err := strconv.ParseUint(v, 16, 32); err == nil {
+			node = uint32(u)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.cfg.History(node, hours))
+}
+
 // broadcast (NODEINFO_APP + want_response). Config.SendRollcall is
 // wired by tetherd to the attached node; unset (legacy/serial modes)
 // answers 501 exactly like handleCmd does without SendCommand.

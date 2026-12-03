@@ -24,6 +24,7 @@
 package main
 
 import (
+	"strings"
 	"context"
 	"fmt"
 	"log/slog"
@@ -33,6 +34,7 @@ import (
 	"github.com/jbutlerdev/tether/go/internal/codec"
 	"github.com/jbutlerdev/tether/go/internal/conv"
 	"github.com/jbutlerdev/tether/go/internal/forge"
+	"github.com/jbutlerdev/tether/go/internal/history"
 	"github.com/jbutlerdev/tether/go/internal/meshtastic"
 	"github.com/jbutlerdev/tether/go/internal/radio"
 	"github.com/jbutlerdev/tether/go/internal/serial"
@@ -54,6 +56,12 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	// Serial transport (real).
 	var bridge radio.Radio
 	var bridgeCleanup func()
+	var retryDone chan struct{}
+	// shutdownCtx gates background attach retries; cleanup fires
+	// shutdownCancel and waits for the in-flight attach to say
+	// goodbye before tearing the bridge down.
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	shutdownCh := shutdownCtx.Done()
 	// Reason the real serial bridge is absent (empty = healthy).
 	// Surfaced on the console bridge card so a loopback fallback
 	// can never masquerade as a connected board.
@@ -62,37 +70,128 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 	// transport (POST /api/cmd -> CMD: hooks on the M5). Remains
 	// nil on the loopback fallback (endpoint reports unavailable).
 	var sendRaw func(env *protocolpb.Envelope) error
+	var histCleanup func()
 	// Meshtastic mode (docs/MESHTASTIC-PTP.md): the bridge is a
 	// STOCK Meshtastic node and tetherd speaks its native protobuf
 	// serial API. The legacy frame-protocol transport is skipped
 	// entirely — it would fight the Meshtastic console for the port.
-	if cfg.Meshtastic.Enabled {
-		mb, merr := meshtastic.NewBridge(meshtastic.BridgeCfg{
-			Port:        cfg.Meshtastic.Port,
-			Baud:        cfg.Meshtastic.Baud,
-			Lat:         cfg.Meshtastic.Lat,
-			Lon:         cfg.Meshtastic.Lon,
-			PingMinutes: cfg.Meshtastic.PingMinutes,
-		})
-		if merr == nil {
-			merr = mb.Init(context.Background(), defaultPresetFor(cfg))
+	// Position history (track view). Opened before the bridge so the
+	// sink is attached on the first session.
+	var histStore *history.Store
+	if cfg.History.Enabled {
+		path := cfg.History.Path
+		if path == "" {
+			path = "/var/lib/tether/positions.jsonl"
 		}
-		if merr != nil {
-			logger.Warn("tetherd: meshtastic bridge failed, using loopback", "err", merr)
-			bridgeErr = fmt.Sprintf("meshtastic %s: %v", cfg.Meshtastic.Port, merr)
-			a, _ := serial.NewLoopbackPair()
-			bridge = a
-			bridgeCleanup = func() { a.Close() }
+		hs, err := history.Open(path, time.Duration(cfg.History.Days)*24*time.Hour)
+		if err != nil {
+			logger.Warn("tetherd: history store unavailable, tracks off", "path", path, "err", err)
 		} else {
-			logger.Info("tetherd: meshtastic bridge online", "port", cfg.Meshtastic.Port)
+			histStore = hs
+			histCleanup = func() { _ = hs.Close() }
+			logger.Info("tetherd: history store online", "path", path, "days", cfg.History.Days)
+		}
+	}
+	if cfg.Meshtastic.Enabled {
+		// attach resolves the bridge port by USB vendor on EVERY
+		// attempt (the RAK re-enumerates across ttyACM* on resets),
+		// inits, and wires sinks/sendRaw. Returns the backoff the
+		// retry loop should wait before trying again: a failed
+		// attach still WRITES want_config, which re-arms the
+		// firmware's 15-min PhoneAPI starve — retrying faster than
+		// that just extends the lockout forever. A port that is
+		// simply absent (cable unplugged) writes nothing, so it
+		// retries fast.
+		// ctx gates every attach: a SIGTERM mid-handshake must cancel
+		// Init AND close the bridge, so the session teardown writes
+		// ToRadio{disconnect}; an attach killed mid-flight without
+		// that goodbye starves the firmware console for 15 min.
+		attach := func(ctx context.Context) (time.Duration, error) {
+			port := cfg.Meshtastic.Port
+			v := cfg.Meshtastic.Vendor
+			if v == "" {
+				v = "239a" // Adafruit/RAK — the lab bridge's USB vendor
+			}
+			if v != "off" {
+				port = resolveVendorPort(v, port)
+			}
+			logger.Info("tetherd: bridge attach attempt", "port", port,
+				"exists", fileExists(port))
+			mb, err := meshtastic.NewBridge(meshtastic.BridgeCfg{
+				Port:        port,
+				Baud:        cfg.Meshtastic.Baud,
+				Lat:         cfg.Meshtastic.Lat,
+				Lon:         cfg.Meshtastic.Lon,
+				PingMinutes: cfg.Meshtastic.PingMinutes,
+			})
+			if err != nil {
+				return time.Minute, err
+			}
+			if err := mb.Init(ctx, defaultPresetFor(cfg)); err != nil {
+				mb.Close() // cancel session ctx -> session returns -> goodbye written
+				bd := time.Minute
+				if strings.Contains(err.Error(), "handshake") {
+					bd = 18 * time.Minute
+				}
+				return bd, err
+			}
+			// NOTE: bridge/sendRaw are read by the pipeline
+			// goroutines; a single aligned pointer store is atomic
+			// in practice on our targets, and the swap is once per
+			// attach, not per packet.
 			bridge = mb
 			sendRaw = func(env *protocolpb.Envelope) error {
 				c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
 				return mb.Send(c, env)
 			}
+			if histStore != nil {
+				mb.Client().SetPositionSink(func(o meshtastic.PositionObs) {
+					stored := histStore.Add(history.Entry{
+						Node: o.Node, Name: mb.Client().NameFor(o.Node),
+						Lat: o.Lat, Lon: o.Lon, Alt: o.Alt,
+						At: o.At, SNR: o.SNR, Source: o.Source,
+					})
+					logger.Info("tetherd: position obs", "node", fmt.Sprintf("!%08x", o.Node),
+						"lat", o.Lat, "lon", o.Lon, "stored", stored)
+				})
+			}
 			DaemonMeshtastic = mb
-			bridgeCleanup = func() { mb.Close() }
+			bridgeCleanup = func() { mb.Close(); if histCleanup != nil { histCleanup() } }
+			logger.Info("tetherd: meshtastic bridge online", "port", port)
+			return 0, nil
+		}
+		backoff, merr := attach(context.Background())
+		if merr != nil {
+			logger.Warn("tetherd: meshtastic bridge failed, using loopback + background retry",
+				"err", merr, "retry_in", backoff)
+			bridgeErr = fmt.Sprintf("meshtastic %s: %v", cfg.Meshtastic.Port, merr)
+			a, _ := serial.NewLoopbackPair()
+			bridge = a
+			bridgeCleanup = func() { a.Close() }
+			retryDone = make(chan struct{})
+			go func() {
+				defer close(retryDone)
+				// Loopback keeps the pipeline alive meanwhile; every
+				// failed attempt advances backoff (starve-safe), and
+				// success upgrades the pipeline to the real radio.
+				for {
+					select {
+					case <-shutdownCh:
+						return
+					case <-time.After(backoff):
+					}
+					var err error
+					if backoff, err = attach(shutdownCtx); err == nil {
+						bridgeErr = ""
+						return
+					}
+					if shutdownCtx.Err() != nil {
+						return // dying; attach already said goodbye
+					}
+					logger.Warn("tetherd: meshtastic retry failed", "err", err, "retry_in", backoff)
+				}
+			}()
 		}
 	} else if port, err := serial.OpenSerialPort(cfg.Serial.Port, cfg.Serial.Baud); true {
 		if err != nil {
@@ -184,6 +283,12 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		}
 		webCfg = webui.Config{Addr: cfg.Web.Addr, STTHealthURL: sttHealth,
 			BridgeError: bridgeErr, TilesDir: cfg.Web.TilesDir,
+			History: func(node uint32, hours float64) any {
+				if histStore == nil {
+					return []any{}
+				}
+				return histStore.Query(node, time.Now().Add(-time.Duration(hours*float64(time.Hour))))
+			},
 			SendRollcall: func() error {
 				if DaemonMeshtastic == nil {
 					return fmt.Errorf("meshtastic disabled")
@@ -255,6 +360,12 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 		Web:        webCfg,
 	}
 	cleanup := func() {
+		if shutdownCancel != nil {
+			shutdownCancel()
+		}
+		if retryDone != nil {
+			<-retryDone // let an in-flight attach finish its goodbye
+		}
 		bridgeCleanup()
 		forgeClient.Close()
 		codecInstance.Close()
@@ -389,4 +500,10 @@ func init() {
 	if _, err := os.Stat("/dev"); err != nil {
 		os.Stderr.Write([]byte("tetherd: no /dev directory — serial transport will fail\n"))
 	}
+}
+
+// fileExists reports whether a device/path is present (attach debug).
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }

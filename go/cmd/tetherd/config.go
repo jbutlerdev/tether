@@ -24,6 +24,7 @@ type Config struct {
 	Audio         AudioConfig         `toml:"audio"`
 	Conversations ConversationsConfig `toml:"conversations"`
 	Web           WebConfig           `toml:"web"`
+	History       HistoryConfig       `toml:"history"`
 	Radio         RadioConfig         `toml:"radio"`
 	Meshtastic    MeshtasticConfig    `toml:"meshtastic"`
 }
@@ -62,9 +63,24 @@ type MapNode struct {
 // skips the legacy frame-protocol transport entirely (it would fight
 // the Meshtastic console over the same port) and drives the board via
 // the native 0x94C3 ToRadio/FromRadio protobuf stream instead.
+// HistoryConfig configures the position-history store backing the
+// console map's track view (internal/history).
+type HistoryConfig struct {
+	Enabled bool   `toml:"enabled"`
+	Path    string `toml:"path"`
+	// Days of history to keep (pruned at load). Default 30.
+	Days int `toml:"days"`
+}
+
+// MeshtasticConfig drives the native-Meshtastic bridge.
+//
+// Vendor: USB idVendor used to RESOLVE Port on every attach attempt
+// (nRF52840 boards re-enumerate across /dev/ttyACM*). "239a"
+// (Adafruit/RAK) is the default; set "off" to use Port verbatim.
 type MeshtasticConfig struct {
 	Enabled bool   `toml:"enabled"`
 	Port    string `toml:"port"`
+	Vendor string `toml:"vendor"`
 	// Baud for the console; Meshtastic nrf52 uses 115200.
 	Baud int `toml:"baud"`
 	// M5Name is the long/short name of the handheld's Meshtastic

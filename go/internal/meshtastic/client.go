@@ -86,6 +86,23 @@ type Config struct {
 	RetryInterval time.Duration
 	// Now overrides the clock (tests).
 	Now func() time.Time
+	// OnPosition fires for every overheard POSITION_APP with a
+	// usable fix. t is the packet's own timestamp when the sending
+	// node's clock looked sane (so an on-node backlog replayed after
+	// reconnect lands on the historical timeline, not "now"), else
+	// arrival time. Used by the history store.
+	OnPosition func(PositionObs)
+}
+
+// PositionObs is one overheard position for the history sink.
+type PositionObs struct {
+	Node   uint32
+	Lat    float64
+	Lon    float64
+	Alt    int32
+	At     time.Time
+	SNR    float32
+	Source string
 }
 
 // Client maintains the serial link + node DB for one Meshtastic node.
@@ -152,12 +169,23 @@ func (c *Client) session(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer p.Close()
 
 	c.mu.Lock()
 	c.port = p
 	c.configOK = false
 	c.mu.Unlock()
+
+	// Goodbye matters on serial: the firmware cannot see us leave, so
+	// without ToRadio{disconnect} it holds the single console seat
+	// open for SERIAL_CONNECTION_TIMEOUT (15 min of "no config" for
+	// every next client). The protobuf comment says it outright:
+	// "useful for serial links where there is no hardware/protocol
+	// based notification that the client has dropped the link".
+	// Best-effort: a dead link just errors, same as no goodbye.
+	defer func() {
+		_ = c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Disconnect{Disconnect: true}})
+		p.Close()
+	}()
 
 	if err := c.requestConfig(p); err != nil {
 		return err
@@ -274,6 +302,18 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 					rec.Lat = float64(pos.GetLatitudeI()) / 1e7
 					rec.Lon = float64(pos.GetLongitudeI()) / 1e7
 					rec.PosLive = true
+					if c.cfg.OnPosition != nil {
+						at := time.Now()
+						if t := pos.GetTime(); t > 1577836800 { // 2020-01-01
+							at = time.Unix(int64(t), 0)
+						}
+						c.cfg.OnPosition(PositionObs{
+							Node: p.GetFrom(),
+							Lat:  rec.Lat, Lon: rec.Lon,
+							Alt: int32(pos.GetAltitude()),
+							At:  at, SNR: p.GetRxSnr(), Source: "air",
+						})
+					}
 				}
 			}
 		}
@@ -744,4 +784,13 @@ func DockHeal(path string, baud int, nbrs []NeighborSeed) error {
 	}
 	time.Sleep(400 * time.Millisecond) // let the firmware drain the frames
 	return nil
+}
+
+// SetPositionSink installs the history sink after construction (the
+// bus/store only exists once the daemon is wired). Call before Start,
+// or from a quiescent point; it mutates cfg under the client lock.
+func (c *Client) SetPositionSink(fn func(PositionObs)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg.OnPosition = fn
 }

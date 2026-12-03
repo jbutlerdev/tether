@@ -419,3 +419,42 @@ func TestWakeConsoleSkipsUartBridges(t *testing.T) {
 		t.Error("ttyACM (native USB-Serial-JTAG) needs the DTR edge")
 	}
 }
+
+// The history sink must fire for packets observed AFTER Init (the
+// daemon attaches the sink once the bus/store exist, i.e. post-Init).
+func TestPositionSinkAfterInit(t *testing.T) {
+	fn := handshakedFake()
+	b := &Bridge{
+		cfg:    BridgeCfg{Port: "x"},
+		pkts:   make(chan Packet, 8),
+		client: New(Config{OpenPort: func() (Port, error) { return fn, nil }}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := b.Init(ctx, mtradio.Preset{}); err != nil {
+		t.Fatal(err)
+	}
+	obs := make(chan PositionObs, 4)
+	b.Client().SetPositionSink(func(o PositionObs) { obs <- o })
+	lt, ln, al, tm := int32(420548010), int32(-711010230), int32(30), uint32(1700000000)
+	payload, _ := proto.Marshal(&mtproto.Position{
+		LatitudeI: &lt, LongitudeI: &ln, Altitude: &al, Time: tm,
+	})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_Packet{
+		Packet: &mtproto.MeshPacket{From: 0xAF90D420, To: 0xFFFFFFFF,
+			PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+				Portnum: mtproto.PortNum_POSITION_APP, Payload: payload,
+			}}},
+	}})
+	select {
+	case o := <-obs:
+		if o.Node != 0xAF90D420 || o.Lat != 42.0548010 {
+			t.Fatalf("bad obs %+v", o)
+		}
+		if !o.At.Equal(time.Unix(1700000000, 0)) {
+			t.Fatalf("packet time lost: %v", o.At)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sink never fired")
+	}
+}

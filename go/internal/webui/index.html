@@ -133,6 +133,14 @@
 <main id="view-map" hidden>
   <div class="mapbar">
     <span>fleet map</span>
+    <label style="margin-left:auto"><input type="checkbox" id="tracks-on"> tracks</label>
+    <select id="tracks-hours">
+      <option value="1">1 h</option>
+      <option value="6">6 h</option>
+      <option value="24" selected>24 h</option>
+      <option value="168">7 d</option>
+      <option value="720">30 d</option>
+    </select>
     <span id="map-status"></span>
   </div>
   <div id="map"></div>
@@ -188,7 +196,7 @@ function showView(v) {
   $('tab-map').classList.toggle('on', v === 'map');
   $('view-console').hidden = v !== 'console';
   $('view-map').hidden = v !== 'map';
-  if (v === 'map') ensureMap();
+  if (v === 'map') { ensureMap(); if (tracksOn) refreshTracks(); }
 }
 
 function ensureMap() {
@@ -222,6 +230,52 @@ function nodeStatus(s, n) {
   return live ? ['ok', 'online'] : ['warn', 'no link'];
 }
 const COLORS = { ok: '#3fb96f', warn: '#d9a03f', err: '#e05d5d' };
+
+// ---- track overlay (GET /api/history) ----------------------------
+let trackLayer = null, tracksOn = false, trackTimer = 0;
+const TRACK_COLORS = ['#4aa3ff','#c07df0','#f07d4a','#4af0c0','#f0d14a','#f04a9e'];
+
+function nodeColor(num) {
+  let h = 0; const x = num >>> 0;
+  for (let i = 0; i < 4; i++) h = (h * 31 + ((x >>> (i * 8)) & 255)) >>> 0;
+  return TRACK_COLORS[h % TRACK_COLORS.length];
+}
+
+async function refreshTracks() {
+  if (!map || !tracksOn) return;
+  const hours = $('tracks-hours').value || '24';
+  try {
+    const r = await fetch('/api/history?hours=' + hours);
+    if (!r.ok) return;
+    const pts = await r.json();
+    if (!trackLayer) { trackLayer = L.layerGroup().addTo(map); }
+    trackLayer.clearLayers();
+    const byNode = {};
+    for (const p of pts || []) (byNode[p.node] = byNode[p.node] || []).push(p);
+    for (const k of Object.keys(byNode)) {
+      const list = byNode[k].sort((a, b) => new Date(a.at) - new Date(b.at));
+      const col = nodeColor(parseInt(k, 10) >>> 0);
+      const latlngs = list.map(p => [p.lat, p.lon]);
+      if (latlngs.length > 1) {
+        trackLayer.addLayer(L.polyline(latlngs, { color: col, weight: 3, opacity: 0.7 }));
+      }
+      const last = list[list.length - 1];
+      const mk = L.circleMarker([last.lat, last.lon], {
+        radius: 4, weight: 1.5, color: col, fillOpacity: 0.9,
+      });
+      mk.bindPopup((last.name || k) + '<br>' + new Date(last.at).toLocaleTimeString() +
+                   '<br>' + list.length + ' pts');
+      trackLayer.addLayer(mk);
+    }
+  } catch (e) { /* transient */ }
+}
+
+function setTracks(on) {
+  tracksOn = on;
+  if (trackLayer) { map.removeLayer(trackLayer); trackLayer = null; }
+  clearInterval(trackTimer);
+  if (on) { refreshTracks(); trackTimer = setInterval(refreshTracks, 60000); }
+}
 
 function renderMap(s) {
   if (!map) return;
@@ -372,6 +426,10 @@ async function tick() {
 
   renderMap(s);
 }
+const trk = $('tracks-on');
+if (trk) trk.addEventListener('change', e => setTracks(e.target.checked));
+const trkH = $('tracks-hours');
+if (trkH) trkH.addEventListener('change', () => { if (tracksOn) refreshTracks(); });
 showView(view);
 tick(); setInterval(tick, POLL_MS);
 </script>

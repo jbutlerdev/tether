@@ -266,7 +266,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.webSrv != nil {
 		goroutines++
 		go func() { errCh <- d.webSrv.Start(d.ctx) }()
-		if DaemonMeshtastic != nil {
+		// The ticker + dock-heal loops run whenever meshtastic is
+		// ENABLED, not merely attached: the bridge may come up later
+		// via the background retry, and the ticker must be ready to
+		// publish it (it nil-guards each tick).
+		if d.cfg.Meshtastic.Enabled {
 			goroutines++
 			go func() { errCh <- d.runMeshtasticTicker(d.ctx) }()
 			go func() { d.runM5ClockHeal(d.ctx) }()
@@ -563,13 +567,19 @@ func (d *Daemon) runM5ClockHeal(ctx context.Context) {
 // idVendor == vendor (ESP32-S3 boards re-enumerate across ports),
 // falling back to prefer when no vendor match exists.
 func resolveVendorPort(vendor, prefer string) string {
-	matches, _ := filepath.Glob("/sys/class/tty/ttyACM*/device/idVendor")
+	matches, _ := filepath.Glob("/sys/class/tty/ttyACM*")
 	for _, m := range matches {
-		b, err := os.ReadFile(m)
+		// ttyACMn/device is the USB INTERFACE (…/3-2:1.0); idVendor
+		// lives on the parent DEVICE (…/3-2). Reading device/idVendor
+		// silently never matched and every caller fell through to
+		// the stale configured path — the bug that hid behind
+		// "handshake timeout" for a whole debugging afternoon.
+		// NOT filepath.Join: Join cleans ".." away at string level.
+		b, err := os.ReadFile(m + "/device/../idVendor")
 		if err != nil || strings.TrimSpace(string(b)) != vendor {
 			continue
 		}
-		return "/dev/" + filepath.Base(filepath.Dir(m))
+		return "/dev/" + filepath.Base(m)
 	}
 	return prefer
 }
@@ -593,6 +603,9 @@ func (d *Daemon) runMeshtasticTicker(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
+			if DaemonMeshtastic == nil {
+				continue // bridge still in background retry
+			}
 			nodes := DaemonMeshtastic.RadioNodes(stale)
 			d.bus.SetRadioNodes(nodes)
 			if t := DaemonMeshtastic.LastRx(); !t.IsZero() {
