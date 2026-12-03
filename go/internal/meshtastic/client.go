@@ -16,6 +16,7 @@
 package meshtastic
 
 import (
+	"sync/atomic"
 	"context"
 	crand "crypto/rand"
 	binary "encoding/binary"
@@ -86,12 +87,34 @@ type Config struct {
 	RetryInterval time.Duration
 	// Now overrides the clock (tests).
 	Now func() time.Time
+	// HeartbeatInterval between ToRadio{heartbeat} keepalives while
+	// the session is open (default 200s). The firmware's serial
+	// console treats a client silent past its connection timeout as
+	// gone and closes the session (stock 15 min; lab fork 6 min) —
+	// ANY ToRadio refreshes it, and the firmware answers a heartbeat
+	// with a queueStatus, which is free send-backpressure telemetry.
+	HeartbeatInterval time.Duration
 	// OnPosition fires for every overheard POSITION_APP with a
 	// usable fix. t is the packet's own timestamp when the sending
 	// node's clock looked sane (so an on-node backlog replayed after
 	// reconnect lands on the historical timeline, not "now"), else
 	// arrival time. Used by the history store.
 	OnPosition func(PositionObs)
+	// Logf receives operational notices (keepalive/reopen events).
+	// nil silences them.
+	Logf func(format string, args ...any)
+	// StallEscalate, when set, is called after each forced reopen
+	// from the keepalive watchdog. Hosts use it for recovery that
+	// the library cannot do (USBDEVFS_RESET on a TinyUSB stack that
+	// has stopped servicing endpoints entirely). Called from a
+	// goroutine; must be safe to call repeatedly.
+	StallEscalate func()
+}
+
+func (c *Client) logf(format string, args ...any) {
+	if c.cfg.Logf != nil {
+		c.cfg.Logf(format, args...)
+	}
 }
 
 // PositionObs is one overheard position for the history sink.
@@ -173,7 +196,103 @@ func (c *Client) session(ctx context.Context) error {
 	c.mu.Lock()
 	c.port = p
 	c.configOK = false
+	// Fresh liveness slate per session: the watchdog measures silence
+	// from THIS attempt's start, so a stale lastRx from a previous
+	// (wedged) session can't make it condemn a session before its
+	// handshake even had a chance. A healthy device answers
+	// want_config in milliseconds.
+	c.lastRx = c.cfg.Now()
 	c.mu.Unlock()
+
+	// Keepalive: without it a merely-idle client (quiet mesh, no
+	// sends) is declared gone by the firmware console timeout and
+	// the session goes deaf until re-handshake.
+	hb := c.cfg.HeartbeatInterval
+	if hb <= 0 {
+		hb = 200 * time.Second
+	}
+	// sentAt tracks whether our keepalives are going out; paired
+	// with lastRx it proves DIRECTION of a stall: we wrote a healthy
+	// keepalive and the device has answered nothing for three whole
+	// rounds => the console is wedged (stock nRF52 TinyUSB OUT/IN
+	// race that our custom bridge firmware's yield-fix exists for).
+	// Reopening the fd is the cheap unwedge; if reopen does not
+	// help, the Start loop's reconnect does.
+	var sentAt atomic.Int64
+	go func() {
+		t := time.NewTicker(hb)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				go func() {
+					// Detached: on the TinyUSB wedge p.Write blocks
+					// in the kernel forever; the ticker must keep
+					// ticking (and the watchdog keep judging).
+					if err := c.send(p, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Heartbeat{
+						Heartbeat: &mtproto.Heartbeat{},
+					}}); err == nil {
+						sentAt.Store(time.Now().UnixNano())
+					} else {
+						c.logf("keepalive write failed: %v", err)
+					}
+				}()
+			}
+		}
+	}()
+	go func() {
+		t := time.NewTicker(hb / 2)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				// Host-side liveness ping: a ToRadio write from a
+				// FRESH fd. Writes queue in the kernel even when the
+				// wedged OUT pipe never drains them, so writes cannot
+				// prove anything; the PROOF is the queueStatus the
+				// firmware answers a live heartbeat with, landing in
+				// our reader (lastRx). No answer for 3+ rounds means
+				// the link is dead in at least one direction —
+				// reopen and re-handshake from scratch.
+				_, _, rx := c.MyNode()
+				if time.Since(rx) > 3*hb {
+					// Ping from a FRESH fd — detached, because on a
+					// wedged device even the write can block in the
+					// kernel and the watchdog tick must survive it.
+					if c.cfg.OpenPort != nil {
+						go func() {
+							pp, err := c.cfg.OpenPort()
+							if err != nil {
+								return
+							}
+							_ = c.send(pp, &mtproto.ToRadio{PayloadVariant: &mtproto.ToRadio_Heartbeat{
+								Heartbeat: &mtproto.Heartbeat{},
+							}})
+							if pc, ok := pp.(io.Closer); ok {
+								time.Sleep(5 * time.Second)
+								_ = pc.Close()
+							}
+						}()
+					}
+				}
+				// One full round after the first ping: no queueStatus
+				// answer means the link is done; close the session fd
+				// (also detached — Close can wait on pending URBs).
+				if time.Since(rx) > 4*hb {
+					c.logf("meshtastic: console silent past keepalive window, forcing reopen")
+					go func() { _ = p.Close() }()
+					if c.cfg.StallEscalate != nil {
+						go c.cfg.StallEscalate()
+					}
+					return
+				}
+			}
+		}
+	}()
 
 	// Goodbye matters on serial: the firmware cannot see us leave, so
 	// without ToRadio{disconnect} it holds the single console seat

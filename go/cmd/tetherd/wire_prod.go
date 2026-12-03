@@ -92,6 +92,17 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 			logger.Info("tetherd: history store online", "path", path, "days", cfg.History.Days)
 		}
 	}
+	bridgeResetter := &usbResetter{
+		vendor: func() string {
+			v := cfg.Meshtastic.Vendor
+			if v == "" {
+				v = "239a"
+			}
+			return v
+		}(),
+		cooldown: 2 * time.Minute,
+		logf:     func(f string, a ...any) { logger.Warn("tetherd: "+fmt.Sprintf(f, a...)) },
+	}
 	if cfg.Meshtastic.Enabled {
 		// attach resolves the bridge port by USB vendor on EVERY
 		// attempt (the RAK re-enumerates across ttyACM* on resets),
@@ -118,8 +129,21 @@ func wireDependencies(configPath string, logger *slog.Logger) (DaemonConfig, fun
 			logger.Info("tetherd: bridge attach attempt", "port", port,
 				"exists", fileExists(port))
 			mb, err := meshtastic.NewBridge(meshtastic.BridgeCfg{
-				Port:        port,
-				Baud:        cfg.Meshtastic.Baud,
+				Port:              port,
+				Baud:              cfg.Meshtastic.Baud,
+				HeartbeatInterval: time.Duration(cfg.Meshtastic.HeartbeatSeconds) * time.Second,
+				Logf:                func(f string, a ...any) { logger.Info("meshtastic: "+fmt.Sprintf(f, a...)) },
+				StallEscalate: func() { _ = bridgeResetter.reset() },
+				ResolvePort: func() string {
+					v := cfg.Meshtastic.Vendor
+					if v == "" {
+						v = "239a"
+					}
+					if v == "off" {
+						return ""
+					}
+					return resolveVendorPort(v, cfg.Meshtastic.Port)
+				},
 				Lat:         cfg.Meshtastic.Lat,
 				Lon:         cfg.Meshtastic.Lon,
 				PingMinutes: cfg.Meshtastic.PingMinutes,

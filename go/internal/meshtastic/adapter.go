@@ -52,6 +52,22 @@ type BridgeCfg struct {
 	// PingMinutes <= 0 disables the heartbeat.
 	Lat, Lon    float64
 	PingMinutes int
+	// HeartbeatInterval: ToRadio{heartbeat} keepalive cadence for
+	// the serial console session (0 = client default 200s).
+	HeartbeatInterval time.Duration
+	// Logf receives client operational notices.
+	Logf func(format string, args ...any)
+	// StallEscalate: host-side recovery beyond session reopen
+	// (USB device reset); see Client Config.StallEscalate.
+	StallEscalate func()
+	// ResolvePort, when set, is called on EVERY port open attempt
+	// (initial attach and each internal 3s retry) and may override
+	// Port by returning a different path ("" = keep Port). USB CDC
+	// devices re-enumerate across /dev/ttyACM* on resets, so a path
+	// resolved once at construction goes stale while the client is
+	// still alive and would leave its retry loop hammering a device
+	// node that no longer exists.
+	ResolvePort func() string
 }
 
 // Bridge implements radio.Radio over one attached Meshtastic node.
@@ -82,22 +98,31 @@ func NewBridge(cfg BridgeCfg) (*Bridge, error) {
 	b := &Bridge{cfg: cfg, pkts: make(chan Packet, 32)}
 	b.client = New(Config{
 		OpenPort: func() (Port, error) {
+			port := cfg.Port
+			if cfg.ResolvePort != nil {
+				if r := cfg.ResolvePort(); r != "" {
+					port = r
+				}
+			}
 			// "tcp://host:port" reaches a networked node (e.g. the
 			// meshzerod Pi at :4403): the TCP API speaks the exact
 			// same StreamAPI framing as the serial console, so the
 			// only difference is how we get a byte pipe — and no
 			// DTR wake dance.
-			if hostport := strings.TrimPrefix(cfg.Port, "tcp://"); hostport != cfg.Port {
+			if hostport := strings.TrimPrefix(port, "tcp://"); hostport != port {
 				return net.DialTimeout("tcp", hostport, 5*time.Second)
 			}
-			p, err := serial.OpenSerialPort(cfg.Port, cfg.Baud)
+			p, err := serial.OpenSerialPort(port, cfg.Baud)
 			if err != nil {
 				return nil, err
 			}
-			wakeConsole(p, cfg.Port)
+			wakeConsole(p, port)
 			return p, nil
 		},
-		Now: cfg.Now,
+		Now:               cfg.Now,
+		HeartbeatInterval: cfg.HeartbeatInterval,
+		Logf:              cfg.Logf,
+		StallEscalate:     cfg.StallEscalate,
 	})
 	return b, nil
 }

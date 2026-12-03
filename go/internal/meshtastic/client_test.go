@@ -1,6 +1,7 @@
 package meshtastic
 
 import (
+	"sync"
 	"bytes"
 	"context"
 	"io"
@@ -74,26 +75,37 @@ func TestFrameTooLarge(t *testing.T) {
 // fakeNode answers want_config with my_info/node_info/config_complete
 // and can push arbitrary FromRadio frames, like a real bridge would.
 type fakeNode struct {
-	r   io.Reader
-	w   chan []byte
-	out chan []byte
+	r      io.Reader
+	w      chan []byte
+	out    chan []byte
+	closed chan struct{}
+	once   sync.Once
 }
 
-func newFake() *fakeNode { return &fakeNode{w: make(chan []byte, 16), out: make(chan []byte, 16)} }
+func newFake() *fakeNode {
+	return &fakeNode{w: make(chan []byte, 16), out: make(chan []byte, 16), closed: make(chan struct{})}
+}
 
 func (f *fakeNode) Read(p []byte) (int, error) {
-	b, ok := <-f.out
-	if !ok {
-		return 0, io.EOF
+	select {
+	case <-f.closed:
+		return 0, io.ErrClosedPipe
+	case b, ok := <-f.out:
+		if !ok {
+			return 0, io.EOF
+		}
+		return copy(p, b), nil
 	}
-	return copy(p, b), nil
 }
 func (f *fakeNode) Write(p []byte) (int, error) {
 	cp := append([]byte{}, p...)
 	f.w <- cp
 	return len(p), nil
 }
-func (f *fakeNode) Close() error { return nil }
+func (f *fakeNode) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	return nil
+}
 
 func fromRadio(fr *mtproto.FromRadio) []byte {
 	b, err := proto.Marshal(fr)
@@ -465,4 +477,74 @@ func TestClientPositionSinkUsesPacketTime(t *testing.T) {
 	if time.Since(got[1].At) > time.Minute {
 		t.Fatalf("zero packet time must fall back to now: %v", got[1].At)
 	}
+}
+
+// An idle session must keep the firmware console alive by itself:
+// the client sends ToRadio{heartbeat} on HeartbeatInterval even when
+// nobody is transmitting.
+func TestClientSendsKeepaliveHeartbeats(t *testing.T) {
+	fn := newFake()
+	c := New(Config{
+		OpenPort:          func() (Port, error) { return fn, nil },
+		HeartbeatInterval: 80 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Start(ctx, nil) }()
+	seen := time.Now().Add(3 * time.Second)
+	found := false
+	for time.Now().Before(seen) && !found {
+		select {
+		case b := <-fn.w:
+			// frame body starts after the 94 C3 len16 header;
+			// 0x3a = ToRadio field 7 (heartbeat), length-delimited
+			if len(b) >= 5 && b[0] == 0x94 && b[1] == 0xC3 && b[4] == 0x3a {
+				found = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !found {
+		t.Fatal("no heartbeat ToRadio written")
+	}
+}
+
+// The stall watchdog must reopen a console that stopped answering our
+// keepalives (stock-firmware TinyUSB OUT/IN wedge): prove it by
+// observing a SECOND want_config on the wire after total RX silence.
+func TestClientWatchdogReopensStalledConsole(t *testing.T) {
+	fn := newFake()
+	c := New(Config{
+		OpenPort: func() (Port, error) {
+			return &oneShotClose{fakeNode: fn}, nil
+		},
+		HeartbeatInterval: 60 * time.Millisecond,
+		RetryInterval:     20 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Start(ctx, nil) }()
+	wantConfigs := 0
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && wantConfigs < 2 {
+		select {
+		case b := <-fn.w:
+			if len(b) >= 5 && b[0] == 0x94 && b[1] == 0xC3 && b[4] == 0x18 {
+				wantConfigs++
+			}
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	if wantConfigs < 2 {
+		t.Fatalf("watchdog never forced a reopen (want_config count=%d)", wantConfigs)
+	}
+}
+
+// oneShotClose gives every session() attempt its own closeable
+// handle over the shared fake, mimicking fresh fds across reopens.
+type oneShotClose struct{ *fakeNode }
+
+func (o *oneShotClose) Close() error {
+	o.fakeNode.once.Do(func() { close(o.fakeNode.closed) })
+	return nil
 }

@@ -81,6 +81,9 @@ type MeshtasticConfig struct {
 	Enabled bool   `toml:"enabled"`
 	Port    string `toml:"port"`
 	Vendor string `toml:"vendor"`
+	// HeartbeatSeconds overrides the 200s ToRadio{heartbeat}
+	// cadence (keep well under the firmware console timeout).
+	HeartbeatSeconds int `toml:"heartbeat_seconds"`
 	// Baud for the console; Meshtastic nrf52 uses 115200.
 	Baud int `toml:"baud"`
 	// M5Name is the long/short name of the handheld's Meshtastic

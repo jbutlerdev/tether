@@ -12,7 +12,7 @@ import (
 
 func main() {
 	b, err := meshtastic.NewBridge(meshtastic.BridgeCfg{
-		Port: os.Args[1], Baud: 115200, InitGrace: 25 * time.Second, PingMinutes: 1, Lat: 42.0546, Lon: -71.1010,
+		Port: os.Args[1], Baud: 115200, InitGrace: 25 * time.Second,
 	})
 	if err != nil {
 		fmt.Println("newbridge:", err)
@@ -22,16 +22,23 @@ func main() {
 	defer cancel()
 	if err := b.Init(ctx, radio.Preset{}); err != nil {
 		fmt.Println("init FAIL:", err)
-		num, ok, rx := b.Client().MyNode()
-		fmt.Printf("diag: mynode=0x%x configOK=%v lastrx=%v\n", num, ok, rx)
 		b.Close()
 		return
 	}
-	num, ok, rx := b.Client().MyNode()
-	fmt.Printf("init OK: mynode=0x%x configOK=%v lastrx=%v nodes=%d\n", num, ok, rx, len(b.Client().Nodes()))
-	// Passive liveness monitor: does the firmware session keep
-	// streaming FromRadio frames (no writes from us at all)?
-	for i := 0; i < 18; i++ {
+	num, ok, _ := b.Client().MyNode()
+	fmt.Printf("init OK: mynode=0x%x configOK=%v nodes=%d\n", num, ok, len(b.Client().Nodes()))
+	if l := b.Client().NodeLoRa(); l != nil {
+		fmt.Printf("lora: region=%v modem=%v spread=%d bw=%d cr=%v ch=%d\n",
+			l.GetRegion(), l.GetModemPreset(), l.GetSpreadFactor(), l.GetBandwidth(),
+			l.GetCodingRate(), l.GetChannelNum())
+	} else {
+		fmt.Println("lora: <no config captured>")
+	}
+	if p := b.Client().NodePos(); p != nil {
+		fmt.Printf("pos: enabled=%v fixed=%v broadcast=%ds\n",
+			p.GetGpsEnabled(), p.GetFixedPosition(), p.GetPositionBroadcastSecs())
+	}
+	for i := 0; i < 12; i++ {
 		time.Sleep(10 * time.Second)
 		_, _, t := b.Client().MyNode()
 		fmt.Printf("t+%3ds lastrx=%v\n", (i+1)*10, t.Format("15:04:05"))
