@@ -404,3 +404,18 @@ func drain() {
 		}
 	}
 }
+
+// CH9102 UART-bridge consoles (ttyUSB*) wire DTR/RTS to GPIO0/EN:
+// the wake toggle there is a hardware reset, so attaches to the
+// oracle must never touch the modem lines.
+func TestWakeConsoleSkipsUartBridges(t *testing.T) {
+	if shouldToggleDTR("/dev/ttyUSB0") {
+		t.Error("ttyUSB (CH9102 auto-program circuit) must not be toggled")
+	}
+	if shouldToggleDTR("tcp://10.10.199.144:4403") {
+		t.Error("tcp must not toggle")
+	}
+	if !shouldToggleDTR("/dev/ttyACM1") {
+		t.Error("ttyACM (native USB-Serial-JTAG) needs the DTR edge")
+	}
+}

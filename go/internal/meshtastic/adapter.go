@@ -94,7 +94,7 @@ func NewBridge(cfg BridgeCfg) (*Bridge, error) {
 			if err != nil {
 				return nil, err
 			}
-			wakeConsole(p)
+			wakeConsole(p, cfg.Port)
 			return p, nil
 		},
 		Now: cfg.Now,
@@ -277,7 +277,21 @@ var _ radio.Radio = (*Bridge)(nil)
 // ToRadio frames — empirically pinned down on the T3-S3 MVS; the nrf52
 // bridge console does not need this). Ports without modem-control
 // support (loopback, tests) skip it.
-func wakeConsole(p Port) {
+// shouldToggleDTR reports whether path is a native USB-Serial-JTAG
+// console (ttyACM*) where RX is only serviced after a DTR edge. On a
+// UART-bridge console (ttyUSB*: the oracle's CH9102) DTR/RTS are wired
+// into the auto-program circuit — RTS is EN and DTR is GPIO0 — so the
+// very toggle that wakes the JTAG console is a hardware RESET there:
+// every attach was secretly rebooting the node (and mid-write resets
+// are how prefs get corrupted). Toggle only on ACM.
+func shouldToggleDTR(path string) bool {
+	return !strings.HasPrefix(path, "/dev/ttyUSB") && !strings.HasPrefix(path, "tcp://")
+}
+
+func wakeConsole(p Port, path string) {
+	if !shouldToggleDTR(path) {
+		return
+	}
 	type dtrSetter interface {
 		SetDTR(bool) error
 		SetRTS(bool) error
