@@ -216,6 +216,11 @@ function ensureMap() {
     maxZoom: 19, maxNativeZoom: 18, minZoom: 0, minNativeZoom: 0,
   }).addTo(map);
   map.on('dragstart zoomstart', () => { if (!programmaticView) userMoved = true; });
+  map.on('zoomend moveend', () => {
+    const el = $('map-status');
+    if (el) el.textContent = 'z' + map.getZoom() + (userMoved ? ' · pinned view' : ' · auto-fit')
+      + ' · min ' + map.getMinZoom() + '/' + tileLayer.options.minZoom;
+  });
   markerLayer = L.layerGroup().addTo(map);
   if (window._lastState) renderMap(window._lastState);
   // Leaflet needs a size recheck after the panel becomes visible.

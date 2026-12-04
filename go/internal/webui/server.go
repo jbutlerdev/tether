@@ -196,6 +196,16 @@ func (s *Server) handleVendor(w http.ResponseWriter, r *http.Request) {
 // tilePathRE hard-whitelists z/x/y.png — the tile dir is operator
 // config, but we still refuse anything that isn't a plain tile path
 // (no .., no hidden files) before touching the filesystem.
+// 1x1 fully-transparent PNG (the canonical 67-byte minimal file).
+var transparentTilePNG = []byte{
+	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+	0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+	0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+	0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+}
+
 var tilePathRE = regexp.MustCompile(`^/tiles/([0-9]{1,2})/([0-9]{1,9})/([0-9]{1,9})\.png$`)
 
 // handleTile serves one OSM tile from the on-disk cache.
@@ -208,8 +218,15 @@ func (s *Server) handleTile(w http.ResponseWriter, r *http.Request) {
 	f := filepath.Join(s.cfg.TilesDir, m[1], m[2], m[3]+".png")
 	b, err := os.ReadFile(f)
 	if err != nil {
-		// Missing tile: transparent grey square, map stays usable.
-		http.NotFound(w, r)
+		// Missing tile: a TRANSPARENT square, not a 404. A 404 makes
+		// the whole viewport go black the moment the user zooms past
+		// the cached range (and floods the console with errors); a
+		// transparent PNG keeps pan/zoom alive and reads as "water /
+		// not yet cached" against the map background. The cache
+		// fills in behind the user via scripts/fetch-tiles.sh.
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(transparentTilePNG)
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
