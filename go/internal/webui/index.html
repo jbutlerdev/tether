@@ -133,6 +133,7 @@
 <main id="view-map" hidden>
   <div class="mapbar">
     <span>fleet map</span>
+    <button id="map-fit" title="Recenter on the fleet">fit</button>
     <label style="margin-left:auto"><input type="checkbox" id="tracks-on"> tracks</label>
     <select id="tracks-hours">
       <option value="1">1 h</option>
@@ -187,6 +188,7 @@ function esc(x) { return String(x ?? '').replace(/[&<>"]/g, c =>
 
 let view = (location.hash === '#/map') ? 'map' : 'console';
 let map = null, tileLayer = null, tilesUrlUsed = '', markerLayer = null, lastNodesJson = '', lastTranscriptKey = '';
+let userMoved = false, programmaticView = false;
 const OSM_CDN = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
 function showView(v) {
@@ -201,14 +203,19 @@ function showView(v) {
 
 function ensureMap() {
   if (map || typeof L === 'undefined') return;
-  map = L.map('map', { zoomControl: true, attributionControl: true })
+  // minZoom 2: continental view. There was no floor on the map but
+  // every poll re-ran fitBounds (see userMoved below), which snapped
+  // the view back to the fleet within one poll — zooming out was
+  // effectively impossible.
+  map = L.map('map', { zoomControl: true, attributionControl: true, minZoom: 2 })
          .setView([42.042, -71.121], 15);   // Easton MA default; fitBounds overrides
   const tiles = (window._lastState && window._lastState.tiles_url) || OSM_CDN;
   tilesUrlUsed = tiles;
   tileLayer = L.tileLayer(tiles, {
     attribution: '&copy; OpenStreetMap contributors',
-    maxZoom: 19, maxNativeZoom: 18,
+    maxZoom: 19, maxNativeZoom: 18, minZoom: 0, minNativeZoom: 0,
   }).addTo(map);
+  map.on('dragstart zoomstart', () => { if (!programmaticView) userMoved = true; });
   markerLayer = L.layerGroup().addTo(map);
   if (window._lastState) renderMap(window._lastState);
   // Leaflet needs a size recheck after the panel becomes visible.
@@ -295,7 +302,14 @@ function renderMap(s) {
   $('map-note').hidden = nodes.length > 0;
   $('map-status').textContent = nodes.length
     ? nodes.length + ' node' + (nodes.length > 1 ? 's' : '') : '';
-  const json = JSON.stringify(nodes);
+  // Geometry signature: rebuild/fit only when a node actually
+  // MOVED (1 cm grid) — NOT on every poll. last_heard_at/snr live in
+  // the same objects and change constantly; the old JSON.stringify
+  // diff treated every poll as a change and re-fitted the viewport,
+  // fighting the user's pan/zoom (zoom-out was undone in ≤5 s).
+  const json = nodes.map(n => (isFinite(n.lat) && isFinite(n.lon))
+    ? Math.round(n.lat * 1e4) + ',' + Math.round(n.lon * 1e4) + ',' + (n.name || '')
+    : '-,' + (n.name || '')).join('|');
   if (json !== lastNodesJson) {          // (re)build markers on config change
     lastNodesJson = json;
     markerLayer.clearLayers();
@@ -311,8 +325,12 @@ function renderMap(s) {
       mk._popHtml = null;                 // skip no-op updates (flicker)
       markerLayer.addLayer(mk);
     }
-    if (pts.length === 1) map.setView(pts[0], 15);
-    else if (pts.length > 1) map.fitBounds(pts, { padding: [50, 50], maxZoom: 16 });
+    if (!userMoved && pts.length) {      // respect the operator's view
+      programmaticView = true;
+      if (pts.length === 1) map.setView(pts[0], 15);
+      else map.fitBounds(pts, { padding: [50, 50], maxZoom: 16 });
+      setTimeout(() => { programmaticView = false; }, 120);
+    }
   }
   // live overlay: recolour + popup content from current state
   const latest = (s.transcripts || []).at(-1);
@@ -426,6 +444,11 @@ async function tick() {
 
   renderMap(s);
 }
+const fitBtn = $('map-fit');
+if (fitBtn) fitBtn.addEventListener('click', () => {
+  userMoved = false; lastNodesJson = '';   // force a rebuild + refit
+  if (window._lastState) renderMap(window._lastState);
+});
 const trk = $('tracks-on');
 if (trk) trk.addEventListener('change', e => setTracks(e.target.checked));
 const trkH = $('tracks-hours');
