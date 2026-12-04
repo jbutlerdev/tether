@@ -10,6 +10,8 @@
 package meshtastic
 
 import (
+	"os"
+	"path/filepath"
 	"context"
 	"errors"
 	"io"
@@ -310,7 +312,31 @@ var _ radio.Radio = (*Bridge)(nil)
 // every attach was secretly rebooting the node (and mid-write resets
 // are how prefs get corrupted). Toggle only on ACM.
 func shouldToggleDTR(path string) bool {
-	return !strings.HasPrefix(path, "/dev/ttyUSB") && !strings.HasPrefix(path, "tcp://")
+	if strings.HasPrefix(path, "/dev/ttyUSB") || strings.HasPrefix(path, "tcp://") {
+		return false
+	}
+	if !strings.HasPrefix(path, "/dev/ttyACM") {
+		return false
+	}
+	// The DTR wake dance exists for ESP32-S3 (vendor 303a) native
+	// USB, whose console sleeps unless DTR is pulsed on open. On the
+	// nRF52840 (239a) TinyUSB CDC it is actively destructive:
+	// line-state flapping races the cdc RX callback and wedges the
+	// data endpoints (writes EIO, session "Lost phone connection"),
+	// which is exactly the sporadic console death tetherd kept
+	// hitting on the RAK bridge. Toggle ONLY for 303a.
+	return ttyUSBVendor(path) == "303a"
+}
+
+// ttyUSBVendor reads the USB idVendor backing a /dev/ttyACMn, via
+// sysfs. "" when unknown (fail closed: no DTR toggling).
+func ttyUSBVendor(path string) string {
+	name := filepath.Base(path) // ttyACM7
+	b, err := os.ReadFile("/sys/class/tty/" + name + "/device/../idVendor")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func wakeConsole(p Port, path string) {

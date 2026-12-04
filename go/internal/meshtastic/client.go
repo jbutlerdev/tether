@@ -382,6 +382,13 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 	c.mu.Lock()
 	c.lastRx = c.cfg.Now()
 	cb := c.onPacket
+	// Position observations are QUEUED, not delivered under the lock:
+	// the sink (tetherd's history store) re-enters the client via
+	// NameFor(), and sync.Mutex is not reentrant — delivering inline
+	// deadlocks the reader holding c.mu, freezing lastRx updates, the
+	// keepalive watchdog and the whole session (the bug that hid
+	// behind "rx fresh but nothing decoded" for an evening).
+	var obs []PositionObs
 	switch k := fr.PayloadVariant.(type) {
 	case *mtproto.FromRadio_MyInfo:
 		c.myNodeNum = k.MyInfo.GetMyNodeNum()
@@ -421,18 +428,16 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 					rec.Lat = float64(pos.GetLatitudeI()) / 1e7
 					rec.Lon = float64(pos.GetLongitudeI()) / 1e7
 					rec.PosLive = true
-					if c.cfg.OnPosition != nil {
-						at := time.Now()
-						if t := pos.GetTime(); t > 1577836800 { // 2020-01-01
-							at = time.Unix(int64(t), 0)
-						}
-						c.cfg.OnPosition(PositionObs{
-							Node: p.GetFrom(),
-							Lat:  rec.Lat, Lon: rec.Lon,
-							Alt: int32(pos.GetAltitude()),
-							At:  at, SNR: p.GetRxSnr(), Source: "air",
-						})
+					at := time.Now()
+					if t := pos.GetTime(); t > 1577836800 { // 2020-01-01
+						at = time.Unix(int64(t), 0)
 					}
+					obs = append(obs, PositionObs{
+						Node: p.GetFrom(),
+						Lat:  rec.Lat, Lon: rec.Lon,
+						Alt: int32(pos.GetAltitude()),
+						At:  at, SNR: p.GetRxSnr(), Source: "air",
+					})
 				}
 			}
 		}
@@ -447,11 +452,24 @@ func (c *Client) handle(fr *mtproto.FromRadio) {
 				WantAck: p.GetWantAck(),
 			}
 			c.mu.Unlock()
+			c.deliverObs(obs)
 			cb(pk)
 			return
 		}
 	}
 	c.mu.Unlock()
+	c.deliverObs(obs)
+}
+
+// deliverObs hands queued position observations to the sink. MUST be
+// called with c.mu NOT held.
+func (c *Client) deliverObs(obs []PositionObs) {
+	if c.cfg.OnPosition == nil {
+		return
+	}
+	for _, o := range obs {
+		c.cfg.OnPosition(o)
+	}
 }
 
 func (c *Client) upsertNodeInfo(ni *mtproto.NodeInfo) {

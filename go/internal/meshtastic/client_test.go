@@ -548,3 +548,39 @@ func (o *oneShotClose) Close() error {
 	o.fakeNode.once.Do(func() { close(o.fakeNode.closed) })
 	return nil
 }
+
+// The history sink re-enters the client (NameFor). Delivering it
+// under c.mu self-deadlocks the reader; the sink contract is
+// therefore "called without the lock".
+func TestPositionSinkMayReenterClient(t *testing.T) {
+	fn := handshakedFake()
+	done := make(chan PositionObs, 1)
+	var c *Client
+	c = New(Config{
+		OpenPort: func() (Port, error) { return fn, nil },
+		OnPosition: func(o PositionObs) {
+			_ = c.NameFor(o.Node) // would deadlock pre-fix
+			_ = c.LastSeen(o.Node)
+			done <- o
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Start(ctx, nil) }()
+	lt, ln, tm := int32(420548010), int32(-711010230), uint32(1700000000)
+	payload, _ := proto.Marshal(&mtproto.Position{LatitudeI: &lt, LongitudeI: &ln, Time: tm})
+	fn.out <- fromRadio(&mtproto.FromRadio{PayloadVariant: &mtproto.FromRadio_Packet{
+		Packet: &mtproto.MeshPacket{From: 0xAF90D420, To: 0xFFFFFFFF,
+			PayloadVariant: &mtproto.MeshPacket_Decoded{Decoded: &mtproto.Data{
+				Portnum: mtproto.PortNum_POSITION_APP, Payload: payload,
+			}}},
+	}})
+	select {
+	case o := <-done:
+		if o.Node != 0xAF90D420 {
+			t.Fatalf("bad obs %+v", o)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sink deadlocked (never delivered)")
+	}
+}
